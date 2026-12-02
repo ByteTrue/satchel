@@ -4,7 +4,9 @@
 // internal/gateway/responses.go, internal/gateway/anthropic.go,
 // internal/gateway/gemini.go, internal/gateway/vision_mcp.go, and
 // internal/provider/gemini_api.go at commit
-// 4534561f6bb8f8353a67801fbe864a6502517022. HTTP safety helpers are adapted
+// 4534561f6bb8f8353a67801fbe864a6502517022; the vision system prompts and
+// data-URL handling follow vision_mcp.go at commit
+// 74563e10410e4e3fe3a90cad4f06fc2f5ea38707. HTTP safety helpers are adapted
 // from Satchel internal/imagegen/imagegen.go, itself adapted from Magpie
 // internal/gateway/draw.go at that baseline. Magpie is Copyright (c) 2026
 // yetone, MIT licensed; see THIRD_PARTY_NOTICES.md.
@@ -25,15 +27,34 @@ import (
 )
 
 const (
-	maxImageCount  = 4
-	maxImageBytes  = 20 << 20
-	requestTimeout = 55 * time.Second
+	maxImageCount = 4
+	maxImageBytes = 20 << 20
 )
 
-const defaultQuestion = `Describe each image completely, in the order provided, so another AI model can answer from your description alone.
-Transcribe all visible text exactly (OCR), preserving layout where possible, including code, terminal output, error messages, labels, file names, and numbers.
-For screenshots, describe the app or page, layout, and UI state. For charts and tables, include axes, labels, and readable values. For diagrams, describe elements and connections. For photos and drawings, include relevant visual details.
-Describe only what is visible; identify anything unreadable instead of guessing. No preamble.`
+// Durations are variables so tests can exercise the timeout paths without
+// waiting minutes; production never changes them.
+var (
+	requestTimeout = 3 * time.Minute
+	visionWaitMost = 10 * time.Minute
+)
+
+// visionSystem and visionAskSystem are copied from Magpie internal/gateway/
+// vision.go (visionSystem) and internal/gateway/vision_mcp.go (visionAskSystem)
+// at commit 74563e10410e4e3fe3a90cad4f06fc2f5ea38707.
+const visionSystem = `You describe images for an AI model that cannot see them. It will answer the user from your description alone, so leave nothing out that it may need.
+- Transcribe all text exactly as written, keeping its layout: code, terminal output, error messages, logs, UI labels, menus, file names, numbers.
+- For a screenshot of an app or page: which app or page it is, its layout, and the state of what is on it (selected, disabled, checked, highlighted, error states).
+- For a chart or table: its kind, axes and labels, and every value you can read.
+- For a diagram: its elements and how they are connected.
+- For a photo or drawing: what it shows, with the details that matter.
+Describe only what is there. Don't guess at what can't be read, say it can't be read. Don't answer questions or give advice. No preamble.`
+
+const visionAskSystem = `You look at an image for an AI agent that cannot see it, and answer what it asks about the image from what the image shows.
+- Transcribe text exactly as written wherever the answer needs it: code, terminal output, error messages, UI labels, numbers.
+- Say so when what is asked can't be read or isn't in the image; don't guess.
+No preamble.`
+
+const defaultQuestion = `Describe this image.`
 
 // Provider is one configured vision route. BaseURL may include a gateway path;
 // the protocol's version path is added only when its path is empty.
@@ -62,6 +83,16 @@ func (err *redactedError) Unwrap() error { return err.cause }
 type image struct {
 	data     string
 	mimeType string
+	rawURL   string
+}
+
+// source returns the exact data URL the agent supplied, or a rebuilt one for
+// local and downloaded images.
+func (image image) source() string {
+	if image.rawURL != "" {
+		return image.rawURL
+	}
+	return dataURL(image)
 }
 
 // Ask sends 1–4 local images and one question using a non-streaming protocol.
@@ -72,9 +103,10 @@ func Ask(ctx context.Context, provider Provider, paths []string, question string
 	})
 }
 
-// Analyze sends one absolute local path, HTTP(S) URL, or base64 image data URL.
-// Remote images are downloaded through the public-address guard, never by the
-// provider, and all input forms are limited to 20 MiB before base64 encoding.
+// Analyze sends one local path, HTTP(S) URL, or data URL. Local paths may be
+// absolute, relative to the process working directory, prefixed with file://,
+// or start with ~/. Remote images are downloaded through the public-address
+// guard, never by the provider. Data URLs pass through unchanged.
 func Analyze(ctx context.Context, provider Provider, imageRef, prompt string) (Answer, error) {
 	return analyzeWithDownloader(ctx, provider, imageRef, prompt, nil)
 }
@@ -105,21 +137,25 @@ func ask(ctx context.Context, provider Provider, question string, load func(cont
 	if provider.Model == "" {
 		return Answer{}, errors.New("vision model is required")
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, visionWaitMost)
+	defer cancel()
 	images, err := load(ctx)
 	if err != nil {
 		return Answer{}, err
 	}
-	if strings.TrimSpace(question) == "" {
-		question = defaultQuestion
+	system := visionAskSystem
+	question = strings.TrimSpace(question)
+	if question == "" {
+		system, question = visionSystem, defaultQuestion
 	}
-
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-	request, err := buildRequest(provider, images, question)
+	request, err := buildRequest(provider, images, system, question)
 	if err != nil {
 		return Answer{}, err
 	}
-	body, err := post(ctx, provider, request)
+	attemptCtx, cancelAttempt := context.WithTimeout(ctx, requestTimeout)
+	defer cancelAttempt()
+	body, err := post(attemptCtx, provider, request)
 	if err != nil {
 		return Answer{}, err
 	}

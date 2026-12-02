@@ -1,9 +1,11 @@
 // Package webfetch safely retrieves public web pages as paginated text.
 //
 // Fetching and error handling are selectively adapted from Magpie
-// internal/gateway/search_fetch.go at commit
-// 4534561f6bb8f8353a67801fbe864a6502517022. Magpie is Copyright (c) 2026
-// yetone, MIT licensed; see THIRD_PARTY_NOTICES.md.
+// internal/gateway/search_fetch.go at commits
+// 4534561f6bb8f8353a67801fbe864a6502517022 and
+// 74563e10410e4e3fe3a90cad4f06fc2f5ea38707 (read-on text, 5 MiB
+// truncation, ten redirects). Magpie is Copyright (c) 2026 yetone, MIT
+// licensed; see THIRD_PARTY_NOTICES.md.
 package webfetch
 
 import (
@@ -23,7 +25,7 @@ const (
 	maxBodyBytes  = 5 << 20
 	defaultChars  = 20000
 	maxFetchChars = 100000
-	maxRedirects  = 5
+	maxRedirects  = 10
 )
 
 // Fetcher retrieves public HTTP(S) resources. Its zero value is ready to use.
@@ -42,6 +44,7 @@ type Result struct {
 	Title      string `json:"title,omitempty"`
 	Text       string `json:"text"`
 	NextOffset int    `json:"next_offset,omitempty"`
+	TotalChars int    `json:"-"`
 }
 
 // Fetch gets rawURL, converts HTML to Markdown-like text, and returns at most
@@ -49,17 +52,26 @@ type Result struct {
 // at 100000. NextOffset is nonzero only when more text remains.
 func (f Fetcher) Fetch(ctx context.Context, rawURL string, offset, maxChars int) (Result, error) {
 	if strings.TrimSpace(rawURL) == "" {
-		return Result{}, errors.New("web_fetch needs a URL")
+		return Result{}, errors.New("web_fetch needs a url")
 	}
 	if offset < 0 {
-		return Result{}, errors.New("offset cannot be negative")
+		return Result{}, errors.New("offset can't be negative")
 	}
 	if maxChars <= 0 {
 		maxChars = defaultChars
 	}
 	maxChars = min(maxChars, maxFetchChars)
-	u, err := parseHTTPURL(rawURL)
+	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
+		return Result{}, errors.New("web_fetch reads only http:// and https:// URLs, not an invalid URL")
+	}
+	if u.User != nil {
+		return Result{}, errEmbeddedCredentials
+	}
+	if u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return Result{}, fmt.Errorf("web_fetch reads only http:// and https:// URLs, not %s", rawURL)
+	}
+	if u, err = parseHTTPURL(rawURL); err != nil {
 		return Result{}, err
 	}
 	proxy, err := parseProxy(f.Proxy)
@@ -87,15 +99,16 @@ func (f Fetcher) Fetch(ctx context.Context, rawURL string, offset, maxChars int)
 	}
 
 	runes := []rune(text)
-	if offset >= len(runes) {
-		return Result{URL: finalURL, Title: title}, nil
+	total := len(runes)
+	if offset >= total {
+		return Result{URL: finalURL, Title: title, TotalChars: total}, nil
 	}
-	end := min(offset+maxChars, len(runes))
+	end := min(offset+maxChars, total)
 	next := 0
-	if end < len(runes) {
+	if end < total {
 		next = end
 	}
-	return Result{URL: finalURL, Title: title, Text: string(runes[offset:end]), NextOffset: next}, nil
+	return Result{URL: finalURL, Title: title, Text: string(runes[offset:end]), NextOffset: next, TotalChars: total}, nil
 }
 
 func parseProxy(raw string) (*url.URL, error) {
@@ -147,12 +160,9 @@ func fetchPage(ctx context.Context, client *http.Client, u *url.URL) (title, tex
 	defer resp.Body.Close()
 	finalURL = last.Redacted()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 	if err != nil {
 		return "", "", "", err
-	}
-	if len(body) > maxBodyBytes {
-		return "", "", "", errors.New("response body exceeds the 5 MiB limit")
 	}
 	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {

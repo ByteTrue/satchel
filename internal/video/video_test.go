@@ -295,7 +295,7 @@ func TestGenerateValidatesPathsAndNeverOverwrites(t *testing.T) {
 		{name: "relative output", request: Request{Prompt: "x"}, path: "result.mp4", want: "absolute"},
 		{name: "seconds", request: Request{Prompt: "x", Seconds: 16}, path: videoOutputPath(t), want: "1 to 15"},
 		{name: "Ark size", request: Request{Prompt: "x", Size: "junk"}, path: videoOutputPath(t), want: "WIDTHxHEIGHT"},
-		{name: "relative reference", request: Request{Prompt: "x", Image: "first.png"}, path: videoOutputPath(t), want: "absolute"},
+		{name: "missing relative reference", request: Request{Prompt: "x", Image: "first.png"}, path: videoOutputPath(t), want: "stat image reference"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := Generate(context.Background(), configured, test.request, test.path)

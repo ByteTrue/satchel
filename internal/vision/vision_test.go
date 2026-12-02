@@ -109,8 +109,9 @@ func TestProtocolGolden(t *testing.T) {
 			}
 
 			question := test.question
+			system := visionAskSystem
 			if strings.TrimSpace(question) == "" {
-				question = defaultQuestion
+				system, question = visionSystem, defaultQuestion
 			}
 			png64 := base64.StdEncoding.EncodeToString(testPNG)
 			jpeg64 := base64.StdEncoding.EncodeToString(testJPEG)
@@ -118,38 +119,45 @@ func TestProtocolGolden(t *testing.T) {
 			switch test.api {
 			case "openai-completions":
 				want = map[string]any{
-					"model": test.model, "stream": false,
-					"messages": []any{map[string]any{"role": "user", "content": []any{
-						map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + png64}},
-						map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/jpeg;base64," + jpeg64}},
-						map[string]any{"type": "text", "text": question},
-					}}},
+					"model": test.model, "stream": false, "max_tokens": visionMaxTokens,
+					"messages": []any{
+						map[string]any{"role": "system", "content": system},
+						map[string]any{"role": "user", "content": []any{
+							map[string]any{"type": "text", "text": question},
+							map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + png64}},
+							map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/jpeg;base64," + jpeg64}},
+						}},
+					},
 				}
 			case "openai-responses":
 				want = map[string]any{
 					"model": test.model, "stream": false, "store": false,
+					"instructions": system, "max_output_tokens": visionMaxTokens,
 					"input": []any{map[string]any{"type": "message", "role": "user", "content": []any{
+						map[string]any{"type": "input_text", "text": question},
 						map[string]any{"type": "input_image", "detail": "auto", "image_url": "data:image/png;base64," + png64},
 						map[string]any{"type": "input_image", "detail": "auto", "image_url": "data:image/jpeg;base64," + jpeg64},
-						map[string]any{"type": "input_text", "text": question},
 					}}},
 				}
 			case "anthropic-messages":
 				want = map[string]any{
-					"model": test.model, "stream": false, "max_tokens": anthropicMaxTokens,
+					"model": test.model, "stream": false, "max_tokens": visionMaxTokens,
+					"system": system,
 					"messages": []any{map[string]any{"role": "user", "content": []any{
+						map[string]any{"type": "text", "text": question},
 						map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": png64}},
 						map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/jpeg", "data": jpeg64}},
-						map[string]any{"type": "text", "text": question},
 					}}},
 				}
 			case "google-generative-ai":
 				want = map[string]any{
 					"contents": []any{map[string]any{"role": "user", "parts": []any{
+						map[string]any{"text": question},
 						map[string]any{"inlineData": map[string]any{"mimeType": "image/png", "data": png64}},
 						map[string]any{"inlineData": map[string]any{"mimeType": "image/jpeg", "data": jpeg64}},
-						map[string]any{"text": question},
 					}}},
+					"systemInstruction": map[string]any{"parts": []any{map[string]any{"text": system}}},
+					"generationConfig":  map[string]any{"maxOutputTokens": visionMaxTokens},
 				}
 			}
 			if body := jsonValue(t, got.body); !reflect.DeepEqual(body, jsonValue(t, mustMarshal(t, want))) {
@@ -171,7 +179,7 @@ func TestDefaultProtocolEndpoints(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.api, func(t *testing.T) {
-			request, err := buildRequest(Provider{API: test.api, Model: "vision-model"}, []image{{data: "aA==", mimeType: "image/png"}}, "q")
+			request, err := buildRequest(Provider{API: test.api, Model: "vision-model"}, []image{{data: "aA==", mimeType: "image/png"}}, "system", "q")
 			if err != nil {
 				t.Fatal(err)
 			}

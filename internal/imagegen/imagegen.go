@@ -17,10 +17,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+
+	"satchel/internal/localfile"
 )
 
 const (
@@ -29,8 +30,11 @@ const (
 	maxReferenceBytes     = 20 << 20
 	maxResponseBytes      = 256 << 20
 	maxErrorResponseBytes = 1 << 20
-	requestTimeout        = 5 * time.Minute
 )
+
+// requestTimeout is the drawing limit. It is a variable only so tests can
+// shorten it; users always get fifteen minutes.
+var requestTimeout = 15 * time.Minute
 
 // Provider is one configured image-generation route. BaseURL includes any
 // gateway path; the selected API's default path is added when its path is empty.
@@ -43,15 +47,22 @@ type Provider struct {
 	HTTPClient *http.Client
 }
 
-// Request is one generation or edit. Images are absolute local file paths or
-// public HTTP(S) URLs. N defaults to 1 and may be at most 8.
+// Request is one generation or edit. Images are local paths (absolute,
+// relative to the working directory, ~/ or file://), public HTTP(S) URLs or
+// base64 data URLs. N defaults to 1 and may be at most 8.
 type Request struct {
 	Prompt     string
 	Images     []string
 	N          int
 	Size       string
 	Quality    string
+	Complexity string
 	Background string
+	Resolution string
+
+	// tier is Resolution after ImageTier settles it: 1K, 2K, 4K or "". It is
+	// unexported so callers cannot skip the size checks.
+	tier string
 }
 
 // Image is an inline generated image.
@@ -59,6 +70,9 @@ type Image struct {
 	Data          []byte
 	MIMEType      string
 	RevisedPrompt string
+	// Text is what the model said beside the image, when the API answers
+	// with text as well (Gemini does).
+	Text string
 }
 
 type referenceImage struct {
@@ -88,14 +102,6 @@ func generate(ctx context.Context, provider Provider, request Request, downloade
 	default:
 		return nil, fmt.Errorf("unsupported image API %q", provider.API)
 	}
-	if provider.API != "openai" {
-		if request.Quality != "" {
-			return nil, fmt.Errorf("quality is unsupported for image API %q", provider.API)
-		}
-		if request.Background != "" {
-			return nil, fmt.Errorf("background is unsupported for image API %q", provider.API)
-		}
-	}
 	if provider.Model == "" {
 		return nil, errors.New("image model is required")
 	}
@@ -111,6 +117,13 @@ func generate(ctx context.Context, provider Provider, request Request, downloade
 	if len(request.Images) > maxReferenceImages {
 		return nil, fmt.Errorf("at most %d reference images are allowed", maxReferenceImages)
 	}
+	// Resolution is already settled by the caller (auto becomes ""). Do not
+	// derive a tier from Size here, or auto + size=4K would still ask for 4K.
+	tier, err := ImageTier(request.Resolution, "", "")
+	if err != nil {
+		return nil, err
+	}
+	request.tier = tier
 
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
@@ -118,18 +131,43 @@ func generate(ctx context.Context, provider Provider, request Request, downloade
 	if err != nil {
 		return nil, err
 	}
-	switch provider.API {
-	case "openai":
-		return generateOpenAI(ctx, provider, request, refs, downloader)
-	case "gemini":
-		return generateGemini(ctx, provider, request, refs)
-	case "dashscope":
-		return generateDashscope(ctx, provider, request, refs, downloader)
-	case "ark":
-		return generateArk(ctx, provider, request, refs, downloader)
-	default:
-		return generateOpenRouter(ctx, provider, request, refs, downloader)
+	draw := func(request Request) ([]Image, error) {
+		switch provider.API {
+		case "openai":
+			return generateOpenAI(ctx, provider, request, refs, downloader)
+		case "gemini":
+			return generateGemini(ctx, provider, request, refs)
+		case "dashscope":
+			return generateDashscope(ctx, provider, request, refs, downloader)
+		case "ark":
+			return generateArk(ctx, provider, request, refs, downloader)
+		default:
+			return generateOpenRouter(ctx, provider, request, refs, downloader)
+		}
 	}
+	images, err = draw(request)
+	if err != nil && request.tier != "" && tierRefused(err) {
+		// The model may not take a resolution though it takes a size. Ask
+		// once more without it, at the size or ratio asked, and keep the
+		// first error if that fails too.
+		firstErr := err
+		plain := request
+		plain.tier = ""
+		plain.Size = shapeOf(request.Size)
+		images, err = draw(plain)
+		if err != nil {
+			err = firstErr
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, errors.New("image generation took longer than 15 minutes")
+	}
+	return images, err
+}
+
+func tierRefused(err error) bool {
+	code := statusCode(err)
+	return code == http.StatusBadRequest || code == http.StatusUnprocessableEntity
 }
 
 func loadReferences(ctx context.Context, downloader *imageDownloader, paths []string) ([]referenceImage, error) {
@@ -138,18 +176,37 @@ func loadReferences(ctx context.Context, downloader *imageDownloader, paths []st
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if hasHTTPScheme(path) {
-			image, err := downloadImage(ctx, downloader, path, maxReferenceBytes)
+		value := strings.TrimSpace(path)
+		if hasHTTPScheme(value) {
+			image, err := downloadImage(ctx, downloader, value, maxReferenceBytes)
 			if err != nil {
 				return nil, fmt.Errorf("download reference image: %w", err)
 			}
 			out = append(out, image)
 			continue
 		}
-		if !filepath.IsAbs(path) {
-			return nil, fmt.Errorf("reference image %q must be an absolute local path or HTTP(S) URL", path)
+		if hasDataScheme(value) {
+			image, err := dataURLReference(value)
+			if err != nil {
+				return nil, fmt.Errorf("reference image: %w", err)
+			}
+			out = append(out, image)
+			continue
 		}
-		f, err := os.Open(path)
+		local, err := localfile.Resolve(value)
+		if err != nil {
+			return nil, fmt.Errorf("reference image: %w", err)
+		}
+		// Stat before Open: opening a FIFO can block before its non-regular
+		// type would otherwise be rejected.
+		info, err := os.Stat(local)
+		if err != nil {
+			return nil, fmt.Errorf("stat reference image: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("reference image %q is not a regular file", path)
+		}
+		f, err := os.Open(local)
 		if err != nil {
 			return nil, fmt.Errorf("open reference image: %w", err)
 		}
@@ -189,6 +246,39 @@ func readReferenceFile(f *os.File) ([]byte, error) {
 		return nil, fmt.Errorf("image exceeds %d bytes", int64(maxReferenceBytes))
 	}
 	return data, nil
+}
+
+func hasDataScheme(value string) bool {
+	return len(value) >= len("data:") && strings.EqualFold(value[:len("data:")], "data:")
+}
+
+func dataURLReference(value string) (referenceImage, error) {
+	meta, encoded, ok := strings.Cut(value[len("data:"):], ",")
+	if !ok || !strings.HasSuffix(strings.ToLower(meta), ";base64") {
+		return referenceImage{}, errors.New("data URL must contain base64 data")
+	}
+	declared := strings.ToLower(strings.TrimSpace(meta[:len(meta)-len(";base64")]))
+	if !strings.HasPrefix(declared, "image/") {
+		return referenceImage{}, errors.New("data URL must declare an image MIME type")
+	}
+	if len(encoded) > base64.StdEncoding.EncodedLen(maxReferenceBytes)+4 {
+		return referenceImage{}, fmt.Errorf("reference image exceeds %d bytes", maxReferenceBytes)
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return referenceImage{}, errors.New("data URL is not valid base64")
+	}
+	if len(data) == 0 {
+		return referenceImage{}, errors.New("data URL decodes to no bytes")
+	}
+	if len(data) > maxReferenceBytes {
+		return referenceImage{}, fmt.Errorf("reference image exceeds %d bytes", maxReferenceBytes)
+	}
+	mimeType := sniffImage(data)
+	if mimeType == "" {
+		return referenceImage{}, errors.New("data URL must contain PNG, JPEG, GIF, or WebP bytes")
+	}
+	return referenceImage{data: data, mimeType: mimeType}, nil
 }
 
 func sniffImage(data []byte) string {
@@ -276,7 +366,11 @@ func post(ctx context.Context, provider Provider, endpoint, contentType string, 
 	}
 	res, err := clone.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s request failed: %s", provider.API, redactText(err.Error(), provider))
+		message := redactText(err.Error(), provider)
+		if message != err.Error() {
+			err = errors.New(message)
+		}
+		return nil, fmt.Errorf("%s request failed: %w", provider.API, err)
 	}
 	defer res.Body.Close()
 	limit := int64(maxResponseBytes)
@@ -291,9 +385,27 @@ func post(ctx context.Context, provider Provider, endpoint, contentType string, 
 		return nil, fmt.Errorf("%s response exceeds %d bytes", provider.API, limit)
 	}
 	if res.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("%s: %s%s", provider.API, res.Status, upstreamDetails(provider, responseBody))
+		return nil, &upstreamStatusError{code: res.StatusCode, err: fmt.Errorf("%s: %s%s", provider.API, res.Status, upstreamDetails(provider, responseBody))}
 	}
 	return responseBody, nil
+}
+
+// upstreamStatusError keeps the HTTP status of a failed provider response so
+// a drawing can retry once without a resolution the model refused.
+type upstreamStatusError struct {
+	code int
+	err  error
+}
+
+func (e *upstreamStatusError) Error() string { return e.err.Error() }
+func (e *upstreamStatusError) Unwrap() error { return e.err }
+
+func statusCode(err error) int {
+	var status *upstreamStatusError
+	if errors.As(err, &status) {
+		return status.code
+	}
+	return 0
 }
 
 func vendorMessage(body []byte) string {

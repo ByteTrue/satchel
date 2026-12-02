@@ -28,6 +28,7 @@ type geminiGoldenRequest struct {
 		CandidateCount     int      `json:"candidateCount"`
 		ImageConfig        struct {
 			AspectRatio string `json:"aspectRatio"`
+			ImageSize   string `json:"imageSize"`
 		} `json:"imageConfig"`
 	} `json:"generationConfig"`
 }
@@ -67,7 +68,7 @@ func TestGeminiNativeGoldenAndMultiImageLoop(t *testing.T) {
 			t.Errorf("generationConfig = %#v", config)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":%q}}]}}]}`,
+		fmt.Fprintf(w, `{"candidates":[{"content":{"parts":[{"text":"Here is blue."},{"inlineData":{"mimeType":"image/png","data":%q}}]}}]}`,
 			base64.StdEncoding.EncodeToString(testPNG))
 	}))
 	defer server.Close()
@@ -84,6 +85,54 @@ func TestGeminiNativeGoldenAndMultiImageLoop(t *testing.T) {
 	}
 	if len(images) != 2 || !bytes.Equal(images[0].Data, testPNG) || !bytes.Equal(images[1].Data, testPNG) {
 		t.Fatalf("images = %#v", images)
+	}
+	if images[0].Text != "Here is blue." {
+		t.Fatalf("model text = %q", images[0].Text)
+	}
+}
+
+func TestGeminiAsksForImageSize(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload geminiGoldenRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		config := payload.GenerationConfig
+		if config.ImageConfig.AspectRatio != "16:9" || config.ImageConfig.ImageSize != "2K" {
+			t.Errorf("imageConfig = %#v", config.ImageConfig)
+		}
+		fmt.Fprintf(w, `{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":%q}}]}}]}`,
+			base64.StdEncoding.EncodeToString(testPNG))
+	}))
+	defer server.Close()
+
+	_, err := Generate(context.Background(), Provider{
+		API: "gemini", BaseURL: server.URL, Model: "gemini-3-pro-image", HTTPClient: server.Client(),
+	}, Request{Prompt: "draw", N: 1, Size: "16:9", Resolution: "2K"})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGeminiLeavesOutImageSizeAModelCannotTake(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload geminiGoldenRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		if got := payload.GenerationConfig.ImageConfig.ImageSize; got != "" {
+			t.Errorf("imageSize = %q for a model that does not take one", got)
+		}
+		fmt.Fprintf(w, `{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":%q}}]}}]}`,
+			base64.StdEncoding.EncodeToString(testPNG))
+	}))
+	defer server.Close()
+
+	_, err := Generate(context.Background(), Provider{
+		API: "gemini", BaseURL: server.URL, Model: "gemini-2.5-flash-image", HTTPClient: server.Client(),
+	}, Request{Prompt: "draw", N: 1, Size: "16:9", Resolution: "4K"})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

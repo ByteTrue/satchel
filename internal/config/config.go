@@ -64,8 +64,9 @@ type ImageConfig struct {
 }
 
 type ImageDefault struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	Resolution string `json:"resolution,omitempty"`
 }
 
 type ImageProvider struct {
@@ -123,13 +124,14 @@ type ResolvedWebProvider struct {
 }
 
 type ResolvedImage struct {
-	Provider  string
-	Model     string
-	OutputDir string
-	API       string
-	BaseURL   string
-	APIKey    string
-	Headers   map[string]string
+	Provider   string
+	Model      string
+	Resolution string
+	OutputDir  string
+	API        string
+	BaseURL    string
+	APIKey     string
+	Headers    map[string]string
 }
 
 func Default() *Config {
@@ -266,14 +268,19 @@ func ResolveImage(cfg *Config) (ResolvedImage, error) {
 		}
 		headers[name] = resolved
 	}
+	resolution := strings.TrimSpace(selection.Resolution)
+	if resolution == "" {
+		resolution = "auto"
+	}
 	return ResolvedImage{
-		Provider:  selection.Provider,
-		Model:     selection.Model,
-		OutputDir: cfg.Image.OutputDir,
-		API:       provider.API,
-		BaseURL:   baseURL,
-		APIKey:    apiKey,
-		Headers:   headers,
+		Provider:   selection.Provider,
+		Model:      selection.Model,
+		Resolution: resolution,
+		OutputDir:  cfg.Image.OutputDir,
+		API:        provider.API,
+		BaseURL:    baseURL,
+		APIKey:     apiKey,
+		Headers:    headers,
 	}, nil
 }
 
@@ -475,6 +482,9 @@ func validate(cfg *Config) error {
 	if cfg.Image.OutputDir != "" && !filepath.IsAbs(cfg.Image.OutputDir) {
 		return errors.New("image outputDir must be an absolute path")
 	}
+	if cfg.Image.Default.Resolution != "" && !validImageResolution(cfg.Image.Default.Resolution) {
+		return fmt.Errorf("image default resolution must be 1K, 2K, 4K or auto, not %q", cfg.Image.Default.Resolution)
+	}
 	for name, provider := range cfg.Image.Providers {
 		if err := validateProvider(name, provider); err != nil {
 			return err
@@ -554,6 +564,15 @@ func sensitiveConfiguredURL(value string) bool {
 	return err != nil || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != ""
 }
 
+func validImageResolution(resolution string) bool {
+	switch {
+	case strings.EqualFold(resolution, "1K"), strings.EqualFold(resolution, "2K"), strings.EqualFold(resolution, "4K"), strings.EqualFold(resolution, "auto"):
+		return true
+	default:
+		return false
+	}
+}
+
 func supportedVisionAPI(api string) bool {
 	switch api {
 	case "openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai":
@@ -569,7 +588,8 @@ func supportedVideoAPI(api string) bool {
 
 func supportedWebProvider(name string) bool {
 	switch name {
-	case "exa-free", "bing", "searxng", "bocha", "tavily", "exa", "brave", "jina", "firecrawl":
+	case "exa-free", "bing", "searxng", "bocha", "tavily", "exa", "brave", "jina", "firecrawl",
+		"you", "deepseek", "volcengine", "wsa", "tinyfish":
 		return true
 	default:
 		return false

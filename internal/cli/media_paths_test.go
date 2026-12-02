@@ -20,7 +20,8 @@ func TestResolveMediaPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := resolveMediaPaths([]string{"assets/a.png", "https://example.test/a.png", "data:image/png;base64,AA==", "~/a.png"})
+	local := filepath.Join(dir, "assets", "a.png")
+	got, err := resolveMediaPaths([]string{"assets/a.png", "https://example.test/a.png", "data:image/png;base64,AA==", "~/a.png", "file://" + local})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +29,7 @@ func TestResolveMediaPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{filepath.Join(cwd, "assets", "a.png"), "https://example.test/a.png", "data:image/png;base64,AA==", filepath.Join(home, "a.png")}
+	want := []string{filepath.Join(cwd, "assets", "a.png"), "https://example.test/a.png", "data:image/png;base64,AA==", filepath.Join(home, "a.png"), local}
 	for i := range want {
 		if got[i] != want[i] {
 			t.Errorf("path %d = %q, want %q", i, got[i], want[i])

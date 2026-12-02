@@ -214,6 +214,45 @@ func TestResolveImageResolvesWholeEnvReferencesOnly(t *testing.T) {
 	}
 }
 
+func TestImageResolutionConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("SATCHEL_CONFIG", path)
+	writeFile(t, path, `{"version":1,"image":{"default":{"provider":"p","model":"m"},"providers":{"p":{"api":"openai"}}}}`)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Image.Default.Resolution != "" {
+		t.Fatalf("legacy image resolution = %q, want empty", cfg.Image.Default.Resolution)
+	}
+	resolved, err := ResolveImage(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Resolution != "auto" {
+		t.Fatalf("legacy resolved resolution = %q, want auto", resolved.Resolution)
+	}
+
+	writeFile(t, path, `{"version":1,"image":{"default":{"provider":"p","model":"m","resolution":"2k"},"providers":{"p":{"api":"openai"}}}}`)
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err = ResolveImage(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.Resolution != "2k" {
+		t.Fatalf("resolved resolution = %q, want 2k", resolved.Resolution)
+	}
+
+	writeFile(t, path, `{"version":1,"image":{"default":{"provider":"p","model":"m","resolution":"8K"},"providers":{"p":{"api":"openai"}}}}`)
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "image default resolution") {
+		t.Fatalf("invalid resolution error = %v", err)
+	}
+}
+
 func TestResolveImageErrors(t *testing.T) {
 	t.Run("missing environment variable", func(t *testing.T) {
 		t.Setenv("SATCHEL_TEST_UNSET", "temporary")

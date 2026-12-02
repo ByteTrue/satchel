@@ -1,7 +1,10 @@
-// OpenRouter and Ark protocol details are selectively adapted from Magpie
-// internal/gateway/draw.go and internal/gateway/draw_volcengine.go at commit
-// 4534561f6bb8f8353a67801fbe864a6502517022. The JSON shapes also match
-// pi-package-mono/packages/pi-image-gen/src/providers/{dashscope,ark,openrouter}.ts.
+// OpenRouter, Ark, and DashScope protocol details are selectively adapted
+// from Magpie internal/gateway/draw.go, internal/gateway/draw_volcengine.go,
+// and internal/gateway/draw_dashscope.go at commits
+// 4534561f6bb8f8353a67801fbe864a6502517022 and
+// 74563e10410e4e3fe3a90cad4f06fc2f5ea38707 (watermark/response_format,
+// Seedream tiers, OpenRouter input_references/resolution). The JSON shapes
+// also match pi-package-mono/packages/pi-image-gen/src/providers/{dashscope,ark,openrouter}.ts.
 // Magpie is Copyright (c) 2026 yetone, MIT licensed.
 package imagegen
 
@@ -35,9 +38,17 @@ func generateDashscope(ctx context.Context, provider Provider, request Request, 
 		content = append(content, map[string]any{"image": referenceDataURL(ref)})
 	}
 	content = append(content, map[string]any{"text": request.Prompt})
-	parameters := map[string]any{"n": request.N}
-	if request.Size != "" {
-		parameters["size"] = request.Size
+	size, err := dashScopeSize(shapeOf(request.Size))
+	if err != nil {
+		return nil, err
+	}
+	parameters := map[string]any{"watermark": false}
+	// One image is DashScope's own default; n=1 is not sent.
+	if request.N > 1 {
+		parameters["n"] = request.N
+	}
+	if size != "" {
+		parameters["size"] = size
 	}
 	body, err := json.Marshal(map[string]any{
 		"model":      provider.Model,
@@ -53,6 +64,19 @@ func generateDashscope(ctx context.Context, provider Provider, request Request, 
 		return nil, err
 	}
 	return readDashscopeImages(ctx, provider, responseBody, downloader)
+}
+
+// dashScopeSize is size as DashScope takes it, W*H, or "" for the model's
+// own pick. A ratio is an error saying what to send instead.
+func dashScopeSize(size string) (string, error) {
+	size = strings.TrimSpace(size)
+	switch {
+	case size == "" || strings.EqualFold(size, "auto"):
+		return "", nil
+	case strings.Contains(size, ":"):
+		return "", errors.New("DashScope's image models take no aspect ratio as size: give WIDTHxHEIGHT (e.g. 1328x1328, at most 2048x2048 in pixels), or leave size out for the model to pick one from the prompt")
+	}
+	return strings.ReplaceAll(strings.ToLower(size), "x", "*"), nil
 }
 
 type dashscopeContent struct {
@@ -124,11 +148,14 @@ func generateArk(ctx context.Context, provider Provider, request Request, refs [
 	if err != nil {
 		return nil, err
 	}
-	size, err := arkSize(request.Size)
+	size, err := seedreamSize(provider.Model, shapeOf(request.Size), request.tier)
 	if err != nil {
 		return nil, err
 	}
-	payload := map[string]any{"model": provider.Model, "prompt": request.Prompt, "n": request.N}
+	payload := map[string]any{
+		"model": provider.Model, "prompt": request.Prompt,
+		"watermark": false, "response_format": "b64_json",
+	}
 	if size != "" {
 		payload["size"] = size
 	}
@@ -143,11 +170,42 @@ func generateArk(ctx context.Context, provider Provider, request Request, refs [
 	if err != nil {
 		return nil, err
 	}
-	responseBody, err := post(ctx, provider, base+"/images/generations", "application/json", body, "Authorization", bearerAuth(provider))
-	if err != nil {
-		return nil, err
+	// Ark's images API draws one image a request: ask once per image and keep
+	// every image that came back, failing only when none did.
+	type drawing struct {
+		images []Image
+		err    error
 	}
-	return readOpenAIImages(ctx, provider, responseBody, downloader)
+	drawings := make([]drawing, request.N)
+	done := make(chan struct{}, request.N)
+	for i := range request.N {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			responseBody, err := post(ctx, provider, base+"/images/generations", "application/json", body, "Authorization", bearerAuth(provider))
+			if err == nil {
+				drawings[i].images, err = readOpenAIImages(ctx, provider, responseBody, downloader)
+			}
+			drawings[i].err = err
+		}()
+	}
+	for range request.N {
+		<-done
+	}
+	var images []Image
+	var firstErr error
+	for _, d := range drawings {
+		images = append(images, d.images...)
+		if d.err != nil && firstErr == nil {
+			firstErr = d.err
+		}
+	}
+	if len(images) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	if len(images) > maxImages {
+		images = images[:maxImages]
+	}
+	return images, nil
 }
 
 var arkRatioSizes = map[string]string{
@@ -170,19 +228,52 @@ func arkSize(size string) (string, error) {
 	return size, nil
 }
 
+// openRouterSize is how OpenRouter's images API is told the shape and
+// resolution: an aspect ratio for a ratio or pixel size, the tier's
+// resolution when the model takes one, and size as it is for anything else.
+func openRouterSize(model, size, tier string) map[string]any {
+	out := map[string]any{}
+	switch {
+	case strings.Contains(size, ":"):
+		out["aspect_ratio"] = strings.ReplaceAll(size, " ", "")
+	case isPixels(size):
+		if ratio := aspectOf(size); ratio != "" {
+			out["aspect_ratio"] = ratio
+		}
+		if t := imageSizeOf(size); t != "" && takesImageSize(model) {
+			out["resolution"] = t
+		}
+	case size != "":
+		out["size"] = size
+	}
+	if tier != "" && takesImageSize(model) {
+		out["resolution"] = tier
+	}
+	return out
+}
+
 func generateOpenRouter(ctx context.Context, provider Provider, request Request, refs []referenceImage, downloader *imageDownloader) ([]Image, error) {
 	base, err := normalizeBase(provider.BaseURL, "https://openrouter.ai/api/v1", "/api/v1")
 	if err != nil {
 		return nil, err
 	}
 	payload := map[string]any{"model": provider.Model, "prompt": request.Prompt, "n": request.N}
-	if request.Size != "" {
-		payload["size"] = request.Size
+	for key, value := range openRouterSize(provider.Model, shapeOf(request.Size), request.tier) {
+		payload[key] = value
+	}
+	if request.Quality != "" {
+		payload["quality"] = request.Quality
+	}
+	if request.Background != "" {
+		payload["background"] = request.Background
 	}
 	if len(refs) > 0 {
 		inputs := make([]map[string]any, 0, len(refs))
 		for _, ref := range refs {
-			inputs = append(inputs, map[string]any{"image_url": map[string]string{"url": referenceDataURL(ref)}})
+			inputs = append(inputs, map[string]any{
+				"type":      "image_url",
+				"image_url": map[string]string{"url": referenceDataURL(ref)},
+			})
 		}
 		payload["input_references"] = inputs
 	}

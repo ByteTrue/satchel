@@ -1,6 +1,8 @@
 // OpenAI Images protocol selectively adapted from Magpie
-// internal/gateway/draw.go (drawImages/readImagesAnswer) at commit
-// 4534561f6bb8f8353a67801fbe864a6502517022.
+// internal/gateway/draw.go (drawImages/readImagesAnswer) and
+// internal/gateway/draw_tier.go at commits
+// 4534561f6bb8f8353a67801fbe864a6502517022 and
+// 74563e10410e4e3fe3a90cad4f06fc2f5ea38707 (imagesAPISize and complexity).
 // Magpie is Copyright (c) 2026 yetone, MIT licensed.
 package imagegen
 
@@ -25,11 +27,14 @@ func generateOpenAI(ctx context.Context, provider Provider, request Request, ref
 	var contentType, endpoint string
 	if len(refs) == 0 {
 		payload := map[string]any{"model": provider.Model, "prompt": request.Prompt, "n": request.N}
-		if request.Size != "" {
-			payload["size"] = request.Size
+		if size := openAIImagesSize(provider.Model, shapeOf(request.Size), request.tier); size != "" {
+			payload["size"] = size
 		}
 		if request.Quality != "" {
 			payload["quality"] = request.Quality
+		}
+		if request.Complexity != "" {
+			payload["complexity"] = request.Complexity
 		}
 		if request.Background != "" {
 			payload["background"] = request.Background
@@ -62,8 +67,9 @@ func openAIEditBody(model string, request Request, refs []referenceImage) ([]byt
 	var buffer bytes.Buffer
 	writer := multipart.NewWriter(&buffer)
 	fields := map[string]string{
-		"model": model, "prompt": request.Prompt, "n": strconv.Itoa(request.N), "size": request.Size,
-		"quality": request.Quality, "background": request.Background,
+		"model": model, "prompt": request.Prompt, "n": strconv.Itoa(request.N),
+		"size":    openAIImagesSize(model, shapeOf(request.Size), request.tier),
+		"quality": request.Quality, "complexity": request.Complexity, "background": request.Background,
 	}
 	for key, value := range fields {
 		if value != "" {

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -55,6 +56,30 @@ func TestDownloadVideoRejectsNonPublicTargetsBeforeDial(t *testing.T) {
 	for _, rawURL := range []string{"file:///etc/passwd", "ftp://public.example/video.mp4", "http://user:password@public.example/video.mp4"} {
 		if err := downloadVideo(context.Background(), downloader, rawURL, io.Discard); err == nil {
 			t.Errorf("%s was accepted", rawURL)
+		}
+	}
+}
+
+func TestLoadReferenceAcceptsLocalForms(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	if err := os.MkdirAll(filepath.Join(root, "home"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("first.png", testPNG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "home", "home.png"), testPNG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"first.png", "file://" + filepath.Join(root, "first.png"), "~/home.png"} {
+		ref, err := loadReference(context.Background(), nil, value)
+		if err != nil {
+			t.Fatalf("loadReference(%q): %v", value, err)
+		}
+		if ref.mimeType != "image/png" || len(ref.data) != len(testPNG) {
+			t.Errorf("loadReference(%q) = %d bytes, %s", value, len(ref.data), ref.mimeType)
 		}
 	}
 }

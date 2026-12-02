@@ -12,13 +12,7 @@ import (
 	"satchel/internal/video"
 )
 
-type videoGenerateFunc func(context.Context, video.Provider, video.Request, string) (video.Result, error)
-
 func generateVideo(ctx context.Context, input mcpserver.VideoInput) (mcpserver.GenerationResult, error) {
-	return generateVideoWithGenerator(ctx, input, video.Generate)
-}
-
-func generateVideoWithGenerator(ctx context.Context, input mcpserver.VideoInput, generateFn videoGenerateFunc) (mcpserver.GenerationResult, error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return mcpserver.GenerationResult{}, err
@@ -36,36 +30,64 @@ func generateVideoWithGenerator(ctx context.Context, input mcpserver.VideoInput,
 		return mcpserver.GenerationResult{}, err
 	}
 	outputDir := route.OutputDir
-	if outputDir == "" {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return mcpserver.GenerationResult{}, err
-		}
-		outputDir = filepath.Join(cwd, "generated-videos")
+	target, err := mcpserver.GenerationTarget(outputDir, input.Path, input.Prompt, ".mp4", 0, 1)
+	if err != nil {
+		return mcpserver.GenerationResult{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
+	if outputDir == "" {
+		// A path was given, so the target names the directory to report while
+		// waiting even when no default output directory is configured.
+		outputDir = filepath.Dir(target)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return mcpserver.GenerationResult{}, err
+	}
+	task, err := video.Start(ctx, video.Provider{
+		API: route.API, BaseURL: route.BaseURL, APIKey: route.APIKey,
+		Model: route.Model, Headers: route.Headers,
+	}, video.Request{
+		Prompt: input.Prompt, Seconds: input.Seconds.Value, Size: input.Size,
+		Image: first[0], ReferenceImages: references,
+	})
+	if err != nil {
+		return mcpserver.GenerationResult{}, err
+	}
+	return waitVideoTask(ctx, task, target, outputDir, input.Path, input.Prompt, route.Model, input.Seconds.Value)
+}
+
+func waitVideoTask(ctx context.Context, task *video.Task, target, outputDir, requestedPath, prompt, model string, seconds int) (mcpserver.GenerationResult, error) {
 	for {
-		target, err := mcpserver.GenerationTarget(outputDir, input.Path, input.Prompt, ".mp4", 0, 1)
-		if err != nil {
-			return mcpserver.GenerationResult{}, err
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return mcpserver.GenerationResult{}, err
-		}
-		result, err := generateFn(ctx, video.Provider{
-			API: route.API, BaseURL: route.BaseURL, APIKey: route.APIKey,
-			Model: route.Model, Headers: route.Headers,
-		}, video.Request{
-			Prompt: input.Prompt, Seconds: input.Seconds, Size: input.Size,
-			Image: first[0], ReferenceImages: references,
-		}, target)
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		result, err := task.Wait(waitCtx, target)
+		cancel()
 		if errors.Is(err, os.ErrExist) {
+			target, err = mcpserver.GenerationTarget(outputDir, requestedPath, prompt, ".mp4", 0, 1)
+			if err != nil {
+				return mcpserver.GenerationResult{}, err
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return mcpserver.GenerationResult{}, err
+			}
 			continue
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				_ = task.Cancel(context.Background())
+				return mcpserver.GenerationResult{}, ctx.Err()
+			}
+			var pending *video.PendingError
+			if errors.As(err, &pending) {
+				return mcpserver.GenerationResult{}, &mcpserver.ResumableGenerationError{
+					Err: err,
+					Resume: func(resumeCtx context.Context) (mcpserver.GenerationResult, error) {
+						return waitVideoTask(resumeCtx, task, target, outputDir, requestedPath, prompt, model, seconds)
+					},
+				}
+			}
 			return mcpserver.GenerationResult{}, err
 		}
-		return mcpserver.GenerationResult{Files: []string{result.Path}}, nil
+		return mcpserver.GenerationResult{
+			Kind: "video", Files: []string{result.Path}, Model: model, Seconds: seconds,
+		}, nil
 	}
 }

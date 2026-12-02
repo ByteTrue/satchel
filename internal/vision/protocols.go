@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-const anthropicMaxTokens = 4096
+const visionMaxTokens = 4096
 
 type protocolRequest struct {
 	endpoint string
@@ -17,37 +17,40 @@ type protocolRequest struct {
 	parse    func([]byte) (string, error)
 }
 
-func buildRequest(provider Provider, images []image, question string) (protocolRequest, error) {
+func buildRequest(provider Provider, images []image, system, question string) (protocolRequest, error) {
 	switch provider.API {
 	case "openai-completions":
-		return buildChatRequest(provider, images, question)
+		return buildChatRequest(provider, images, system, question)
 	case "openai-responses":
-		return buildResponsesRequest(provider, images, question)
+		return buildResponsesRequest(provider, images, system, question)
 	case "anthropic-messages":
-		return buildAnthropicRequest(provider, images, question)
+		return buildAnthropicRequest(provider, images, system, question)
 	case "google-generative-ai":
-		return buildGeminiRequest(provider, images, question)
+		return buildGeminiRequest(provider, images, system, question)
 	default:
 		return protocolRequest{}, errors.New("unsupported vision protocol")
 	}
 }
 
-func buildChatRequest(provider Provider, images []image, question string) (protocolRequest, error) {
+func buildChatRequest(provider Provider, images []image, system, question string) (protocolRequest, error) {
 	base, err := normalizeBase(provider.BaseURL, "https://api.openai.com/v1", "/v1")
 	if err != nil {
 		return protocolRequest{}, err
 	}
 	content := make([]map[string]any, 0, len(images)+1)
+	content = append(content, map[string]any{"type": "text", "text": question})
 	for _, image := range images {
 		content = append(content, map[string]any{
 			"type":      "image_url",
-			"image_url": map[string]any{"url": dataURL(image)},
+			"image_url": map[string]any{"url": image.source()},
 		})
 	}
-	content = append(content, map[string]any{"type": "text", "text": question})
 	body, err := json.Marshal(map[string]any{
-		"model": provider.Model, "stream": false,
-		"messages": []map[string]any{{"role": "user", "content": content}},
+		"model": provider.Model, "stream": false, "max_tokens": visionMaxTokens,
+		"messages": []map[string]any{
+			{"role": "system", "content": system},
+			{"role": "user", "content": content},
+		},
 	})
 	if err != nil {
 		return protocolRequest{}, err
@@ -58,20 +61,21 @@ func buildChatRequest(provider Provider, images []image, question string) (proto
 	}, nil
 }
 
-func buildResponsesRequest(provider Provider, images []image, question string) (protocolRequest, error) {
+func buildResponsesRequest(provider Provider, images []image, system, question string) (protocolRequest, error) {
 	base, err := normalizeBase(provider.BaseURL, "https://api.openai.com/v1", "/v1")
 	if err != nil {
 		return protocolRequest{}, err
 	}
 	content := make([]map[string]any, 0, len(images)+1)
+	content = append(content, map[string]any{"type": "input_text", "text": question})
 	for _, image := range images {
 		content = append(content, map[string]any{
-			"type": "input_image", "detail": "auto", "image_url": dataURL(image),
+			"type": "input_image", "detail": "auto", "image_url": image.source(),
 		})
 	}
-	content = append(content, map[string]any{"type": "input_text", "text": question})
 	body, err := json.Marshal(map[string]any{
 		"model": provider.Model, "stream": false, "store": false,
+		"instructions": system, "max_output_tokens": visionMaxTokens,
 		"input": []map[string]any{{"type": "message", "role": "user", "content": content}},
 	})
 	if err != nil {
@@ -83,21 +87,22 @@ func buildResponsesRequest(provider Provider, images []image, question string) (
 	}, nil
 }
 
-func buildAnthropicRequest(provider Provider, images []image, question string) (protocolRequest, error) {
+func buildAnthropicRequest(provider Provider, images []image, system, question string) (protocolRequest, error) {
 	base, err := normalizeBase(provider.BaseURL, "https://api.anthropic.com/v1", "/v1")
 	if err != nil {
 		return protocolRequest{}, err
 	}
 	content := make([]map[string]any, 0, len(images)+1)
+	content = append(content, map[string]any{"type": "text", "text": question})
 	for _, image := range images {
 		content = append(content, map[string]any{
 			"type":   "image",
 			"source": map[string]any{"type": "base64", "media_type": image.mimeType, "data": image.data},
 		})
 	}
-	content = append(content, map[string]any{"type": "text", "text": question})
 	body, err := json.Marshal(map[string]any{
-		"model": provider.Model, "stream": false, "max_tokens": anthropicMaxTokens,
+		"model": provider.Model, "stream": false, "max_tokens": visionMaxTokens,
+		"system":   system,
 		"messages": []map[string]any{{"role": "user", "content": content}},
 	})
 	if err != nil {
@@ -112,20 +117,22 @@ func buildAnthropicRequest(provider Provider, images []image, question string) (
 	}, nil
 }
 
-func buildGeminiRequest(provider Provider, images []image, question string) (protocolRequest, error) {
+func buildGeminiRequest(provider Provider, images []image, system, question string) (protocolRequest, error) {
 	base, err := normalizeBase(provider.BaseURL, "https://generativelanguage.googleapis.com/v1beta", "/v1beta")
 	if err != nil {
 		return protocolRequest{}, err
 	}
 	parts := make([]map[string]any, 0, len(images)+1)
+	parts = append(parts, map[string]any{"text": question})
 	for _, image := range images {
 		parts = append(parts, map[string]any{
 			"inlineData": map[string]any{"mimeType": image.mimeType, "data": image.data},
 		})
 	}
-	parts = append(parts, map[string]any{"text": question})
 	body, err := json.Marshal(map[string]any{
-		"contents": []map[string]any{{"role": "user", "parts": parts}},
+		"contents":          []map[string]any{{"role": "user", "parts": parts}},
+		"systemInstruction": map[string]any{"parts": []map[string]any{{"text": system}}},
+		"generationConfig":  map[string]any{"maxOutputTokens": visionMaxTokens},
 	})
 	if err != nil {
 		return protocolRequest{}, err

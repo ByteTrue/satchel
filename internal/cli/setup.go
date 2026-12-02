@@ -166,6 +166,17 @@ func (p *setupPrompter) configureImage(cfg *config.Config) error {
 	if model == "" {
 		return errors.New("image model cannot be empty")
 	}
+	resolutionDefault := selection.Resolution
+	if resolutionDefault == "" {
+		resolutionDefault = "auto"
+	}
+	resolution, err := p.prompt("Image resolution (1K, 2K, 4K or auto)", resolutionDefault)
+	if err != nil {
+		return err
+	}
+	if !validImageResolution(resolution) {
+		return fmt.Errorf("image resolution must be 1K, 2K, 4K or auto, not %q", resolution)
+	}
 	outputDefault := cfg.Image.OutputDir
 	if outputDefault == "" {
 		home, homeErr := os.UserHomeDir()
@@ -187,9 +198,18 @@ func (p *setupPrompter) configureImage(cfg *config.Config) error {
 	cfg.Image.Providers[providerName] = config.ImageProvider{
 		API: api, BaseURL: baseURL, APIKey: apiKey, Headers: current.Headers,
 	}
-	cfg.Image.Default = config.ImageDefault{Provider: providerName, Model: model}
+	cfg.Image.Default = config.ImageDefault{Provider: providerName, Model: model, Resolution: resolution}
 	cfg.Image.OutputDir = outputDir
 	return nil
+}
+
+func validImageResolution(resolution string) bool {
+	switch {
+	case strings.EqualFold(resolution, "1K"), strings.EqualFold(resolution, "2K"), strings.EqualFold(resolution, "4K"), strings.EqualFold(resolution, "auto"):
+		return true
+	default:
+		return false
+	}
 }
 
 func (p *setupPrompter) configureVideo(cfg *config.Config) error {
@@ -321,19 +341,24 @@ func (p *setupPrompter) configureVision(cfg *config.Config) error {
 var wholeEnvReference = regexp.MustCompile(`^\$([A-Za-z_][A-Za-z0-9_]*)$`)
 
 var webProviderDefaults = map[string]string{
-	"exa-free":  "https://mcp.exa.ai/mcp",
-	"bing":      "https://www.bing.com",
-	"bocha":     "https://api.bochaai.com",
-	"tavily":    "https://api.tavily.com",
-	"brave":     "https://api.search.brave.com",
-	"exa":       "https://api.exa.ai",
-	"jina":      "https://s.jina.ai",
-	"firecrawl": "https://api.firecrawl.dev",
+	"exa-free":   "https://mcp.exa.ai/mcp",
+	"bing":       "https://www.bing.com",
+	"bocha":      "https://api.bochaai.com",
+	"tavily":     "https://api.tavily.com",
+	"brave":      "https://api.search.brave.com",
+	"exa":        "https://api.exa.ai",
+	"jina":       "https://s.jina.ai",
+	"firecrawl":  "https://api.firecrawl.dev",
+	"you":        "https://ydc-index.io",
+	"deepseek":   "https://api.deepseek.com",
+	"volcengine": "https://open.feedcoopapi.com",
+	"wsa":        "https://api.wsa.cloud.tencent.com",
+	"tinyfish":   "https://api.search.tinyfish.ai",
 }
 
 func (p *setupPrompter) configureWeb(cfg *config.Config) error {
 	chainDefault := strings.Join(cfg.Web.Providers, ",")
-	chain, err := p.prompt("Search providers (comma-separated: exa-free, bing, searxng, bocha, tavily, exa, brave, jina, firecrawl)", chainDefault)
+	chain, err := p.prompt("Search providers (comma-separated: exa-free, bing, searxng, bocha, tavily, exa, brave, jina, firecrawl, you, deepseek, volcengine, wsa, tinyfish)", chainDefault)
 	if err != nil {
 		return err
 	}
@@ -363,8 +388,13 @@ func (p *setupPrompter) configureWeb(cfg *config.Config) error {
 		cfg.Web.BaseURLs = make(map[string]string)
 	}
 	for _, name := range providers {
+		requiresKey := name != "exa-free" && name != "bing" && name != "searxng" && name != "you"
 		if name != "exa-free" && name != "bing" {
-			key, err := p.secret("API key or $ENV_VAR for " + name + " (blank keeps current)")
+			label := "API key or $ENV_VAR for " + name + " (blank keeps current)"
+			if name == "you" {
+				label = "API key or $ENV_VAR for you (blank uses free search)"
+			}
+			key, err := p.secret(label)
 			if err != nil {
 				return err
 			}
@@ -372,6 +402,9 @@ func (p *setupPrompter) configureWeb(cfg *config.Config) error {
 				key = cfg.Web.APIKeys[name]
 			}
 			cfg.Web.APIKeys[name] = key
+			if requiresKey && key == "" {
+				return fmt.Errorf("%s requires an API key", name)
+			}
 		}
 
 		baseDefault := cfg.Web.BaseURLs[name]
@@ -394,6 +427,9 @@ func (p *setupPrompter) configureWeb(cfg *config.Config) error {
 			}
 		}
 		cfg.Web.BaseURLs[name] = base
+	}
+	if seen["exa-free"] {
+		fmt.Fprintln(p.out, "Exa-free results are unverified: the hosted Exa MCP provides no structured result metadata.")
 	}
 	proxy, err := p.prompt("HTTP(S) proxy for web fetching (blank keeps current, - disables)", "")
 	if err != nil {

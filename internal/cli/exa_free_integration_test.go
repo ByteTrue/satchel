@@ -80,10 +80,13 @@ func TestSatchelStdioDefaultExaFreeSearch(t *testing.T) {
 		t.Fatalf("web_search = %+v, %v", result, err)
 	}
 	text := mcpText(result)
-	for _, want := range []string{"CLI – Codex", "https://developers.openai.com/codex/cli", "OpenAI's coding agent", "UNVERIFIED"} {
+	for _, want := range []string{"CLI – Codex", "https://developers.openai.com/codex/cli", "OpenAI's coding agent"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("result %q does not contain %q", text, want)
 		}
+	}
+	if strings.Contains(text, "UNVERIFIED") {
+		t.Errorf("Exa text has a non-Magpie trust label: %q", text)
 	}
 	structured, ok := result.StructuredContent.(map[string]any)
 	if !ok || structured["unverified"] != true {

@@ -1,6 +1,10 @@
 // OpenAI-shaped and Ark request/response shapes are selectively adapted from
-// Magpie internal/gateway/video.go at commit
-// 4534561f6bb8f8353a67801fbe864a6502517022.
+// Magpie internal/gateway/video.go at commits
+// 4534561f6bb8f8353a67801fbe864a6502517022 and
+// 74563e10410e4e3fe3a90cad4f06fc2f5ea38707 (Ark 4k/2160p and 21:9 sizes,
+// busy Retry-After status). The task lifecycle is adapted from
+// internal/imagemcp/imagemcp.go at the latter commit.
+// Magpie is Copyright (c) 2026 yetone, MIT licensed.
 package video
 
 import (
@@ -17,6 +21,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -218,7 +223,11 @@ func (a videoAPI) jsonRequest(ctx context.Context, method, endpoint string, body
 		return nil, fmt.Errorf("%s response exceeds %d bytes", a.provider.API, limit)
 	}
 	if res.StatusCode < http.StatusOK || res.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("%s returned HTTP %d%s", a.provider.API, res.StatusCode, upstreamDetails(a.provider, responseBody))
+		return nil, &upstreamStatusError{
+			code:       res.StatusCode,
+			retryAfter: res.Header.Get("Retry-After"),
+			message:    fmt.Sprintf("%s returned HTTP %d%s", a.provider.API, res.StatusCode, upstreamDetails(a.provider, responseBody)),
+		}
 	}
 	return responseBody, nil
 }
@@ -286,27 +295,50 @@ func (r referenceImage) dataURL() string {
 	return "data:" + r.mimeType + ";base64," + base64.StdEncoding.EncodeToString(r.data)
 }
 
-var arkRatios = []string{"1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"}
+// arkRatios and arkTiers follow Magpie internal/gateway/video.go:642-690 at
+// commit 74563e10410e4e3fe3a90cad4f06fc2f5ea38707.
+var arkRatios = []string{"16:9", "4:3", "1:1", "3:4", "9:16", "21:9"}
+
+var arkTiers = []struct {
+	name   string
+	pixels float64
+}{{"480p", 864 * 480}, {"720p", 1280 * 720}, {"1080p", 1920 * 1080}, {"4k", 3840 * 2160}}
 
 func arkSize(size string) (ratio, resolution string, err error) {
-	if size == "" || strings.EqualFold(size, "auto") {
+	size = strings.ToLower(strings.TrimSpace(size))
+	if size == "" || size == "auto" {
 		return "", "", nil
 	}
-	ratioOnly := !strings.Contains(size, "x") && strings.Contains(size, ":")
-	if ratioOnly {
+	for _, tier := range arkTiers {
+		if size == tier.name || tier.name == "4k" && size == "2160p" {
+			return "", tier.name, nil
+		}
+	}
+	if strings.Contains(size, ":") {
 		a, b, _ := strings.Cut(size, ":")
 		x, err1 := strconv.ParseFloat(strings.TrimSpace(a), 64)
 		y, err2 := strconv.ParseFloat(strings.TrimSpace(b), 64)
 		if err1 != nil || err2 != nil || !positive(x) || !positive(y) {
 			return "", "", fmt.Errorf("Ark size %q is not a valid aspect ratio", size)
 		}
+		return nearestRatio(x, y), "", nil
 	}
-	w, h, ok := strings.Cut(strings.ToLower(strings.Replace(size, ":", "x", 1)), "x")
+	w, h, ok := strings.Cut(size, "x")
 	x, err1 := strconv.ParseFloat(w, 64)
 	y, err2 := strconv.ParseFloat(h, 64)
 	if !ok || err1 != nil || err2 != nil || !positive(x) || !positive(y) {
 		return "", "", fmt.Errorf("Ark size %q must be an aspect ratio or WIDTHxHEIGHT", size)
 	}
+	best, bestDistance := "", math.Inf(1)
+	for _, tier := range arkTiers {
+		if distance := math.Abs(math.Log(x * y / tier.pixels)); distance < bestDistance {
+			best, bestDistance = tier.name, distance
+		}
+	}
+	return nearestRatio(x, y), best, nil
+}
+
+func nearestRatio(x, y float64) string {
 	best, bestDistance := "", math.Inf(1)
 	for _, candidate := range arkRatios {
 		a, b, _ := strings.Cut(candidate, ":")
@@ -316,22 +348,27 @@ func arkSize(size string) (ratio, resolution string, err error) {
 			best, bestDistance = candidate, distance
 		}
 	}
-	if ratioOnly {
-		return best, "", nil
-	}
-	switch shorter := math.Min(x, y); {
-	case shorter >= 1080:
-		resolution = "1080p"
-	case shorter >= 720:
-		resolution = "720p"
-	default:
-		resolution = "480p"
-	}
-	return best, resolution, nil
+	return best
 }
 
 func positive(value float64) bool {
 	return value > 0 && !math.IsInf(value, 0) && !math.IsNaN(value)
+}
+
+type upstreamStatusError struct {
+	code       int
+	retryAfter string
+	message    string
+}
+
+func (e *upstreamStatusError) Error() string { return e.message }
+
+func parseRetryAfter(value string) (time.Duration, error) {
+	seconds, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || seconds <= 0 {
+		return 0, errors.New("retry-after is not a positive number of seconds")
+	}
+	return time.Duration(seconds) * time.Second, nil
 }
 
 func vendorMessage(body []byte) string {

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func publicVisionTestURL(t *testing.T, serverURL, path string) string {
@@ -109,23 +110,106 @@ func TestAnalyzeInputForms(t *testing.T) {
 			if form == "http" && strings.Contains(string(got.body), signature) {
 				t.Fatal("signed remote URL was forwarded to the provider")
 			}
-			expectedPrompt := prompt
+			expectedPrompt, expectedSystem := prompt, visionAskSystem
 			if strings.TrimSpace(expectedPrompt) == "" {
-				expectedPrompt = defaultQuestion
+				expectedSystem, expectedPrompt = visionSystem, defaultQuestion
 			}
 			encoded := base64.StdEncoding.EncodeToString(testPNG)
+			expectedURL := "data:image/png;base64," + encoded
+			if form == "data" {
+				expectedURL = input
+			}
 			want := map[string]any{
-				"model": "vision-model", "stream": false,
-				"messages": []any{map[string]any{"role": "user", "content": []any{
-					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + encoded}},
-					map[string]any{"type": "text", "text": expectedPrompt},
-				}}},
+				"model": "vision-model", "stream": false, "max_tokens": visionMaxTokens,
+				"messages": []any{
+					map[string]any{"role": "system", "content": expectedSystem},
+					map[string]any{"role": "user", "content": []any{
+						map[string]any{"type": "text", "text": expectedPrompt},
+						map[string]any{"type": "image_url", "image_url": map[string]any{"url": expectedURL}},
+					}},
+				},
 			}
 			if body := jsonValue(t, got.body); !reflect.DeepEqual(body, jsonValue(t, mustMarshal(t, want))) {
 				t.Errorf("payload mismatch\n got: %s\nwant: %s", mustMarshal(t, body), mustMarshal(t, want))
 			}
 		})
 	}
+}
+
+func TestAnalyzeDataURLPassesThroughUnchanged(t *testing.T) {
+	for _, input := range []string{
+		"data:image/png;base64,!!!not-base64",
+		"data:image/jpeg;base64," + base64.StdEncoding.EncodeToString([]byte("not an image")),
+	} {
+		t.Run(input, func(t *testing.T) {
+			captured := make(chan capturedRequest, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				captured <- capturedRequest{body: body, err: err}
+				_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"seen"}}]}`)
+			}))
+			defer server.Close()
+			if _, err := Analyze(context.Background(), Provider{
+				API: "openai-completions", BaseURL: server.URL, Model: "vision-model",
+			}, input, "q"); err != nil {
+				t.Fatalf("Analyze: %v", err)
+			}
+			got := <-captured
+			if got.err != nil {
+				t.Fatal(got.err)
+			}
+			if !strings.Contains(string(got.body), input) {
+				t.Fatalf("payload did not preserve %q: %s", input, got.body)
+			}
+		})
+	}
+}
+
+func TestVisionTimeouts(t *testing.T) {
+	oldRequest, oldWait := requestTimeout, visionWaitMost
+	t.Cleanup(func() { requestTimeout, visionWaitMost = oldRequest, oldWait })
+
+	t.Run("single request", func(t *testing.T) {
+		requestTimeout, visionWaitMost = 80*time.Millisecond, 2*time.Second
+		started := time.Now()
+		_, err := analyzeWithBlockedProvider(t)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %v", err)
+		}
+		if elapsed := time.Since(started); elapsed < 50*time.Millisecond || elapsed > time.Second {
+			t.Fatalf("single-request timeout took %s", elapsed)
+		}
+	})
+
+	t.Run("whole call", func(t *testing.T) {
+		requestTimeout, visionWaitMost = 2*time.Second, 80*time.Millisecond
+		started := time.Now()
+		_, err := analyzeWithBlockedProvider(t)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error = %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("whole-call timeout took %s, longer than the 2s request budget", elapsed)
+		}
+	})
+}
+
+func analyzeWithBlockedProvider(t *testing.T) (Answer, error) {
+	t.Helper()
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+	path := filepath.Join(t.TempDir(), "image.png")
+	writeTestImage(t, path, testPNG)
+	return Analyze(context.Background(), Provider{
+		API: "openai-completions", BaseURL: server.URL, Model: "vision-model",
+	}, path, "q")
 }
 
 func TestAnalyzeValidationFailsBeforeProvider(t *testing.T) {
@@ -135,20 +219,10 @@ func TestAnalyzeValidationFailsBeforeProvider(t *testing.T) {
 		want  string
 	}{
 		{"empty", func(*testing.T) string { return " " }, "needs an image"},
-		{"relative", func(*testing.T) string { return "image.png" }, "absolute"},
-		{"file URL", func(*testing.T) string { return "file:///tmp/image.png" }, "only absolute"},
+		{"unknown scheme", func(*testing.T) string { return "ftp://public.example/image.png" }, "only local paths"},
 		{"embedded credentials", func(*testing.T) string { return "https://user:pass@public.example/image.png" }, "credentials"},
 		{"data not base64", func(*testing.T) string { return "data:image/png,abc" }, "base64"},
 		{"data not image media", func(*testing.T) string { return "data:text/plain;base64," + base64.StdEncoding.EncodeToString(testPNG) }, "image media type"},
-		{"data invalid base64", func(*testing.T) string { return "data:image/png;base64,!!!" }, "invalid base64"},
-		{"data bad magic", func(*testing.T) string {
-			return "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("not an image"))
-		}, "magic bytes"},
-		{"data too large", func(*testing.T) string {
-			data := make([]byte, maxImageBytes+1)
-			copy(data, testPNG)
-			return "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
-		}, "20 MiB"},
 		{"local bad magic", func(t *testing.T) string {
 			path := filepath.Join(t.TempDir(), "fake.png")
 			writeTestImage(t, path, []byte("not an image"))
@@ -176,6 +250,36 @@ func TestAnalyzeValidationFailsBeforeProvider(t *testing.T) {
 			}
 			if calls.Load() != 0 {
 				t.Fatalf("provider received %d requests", calls.Load())
+			}
+		})
+	}
+}
+
+func TestAnalyzeAcceptsRelativeFileAndHomePaths(t *testing.T) {
+	dir := t.TempDir()
+	writeTestImage(t, filepath.Join(dir, "image.png"), testPNG)
+	t.Setenv("HOME", dir)
+	t.Chdir(dir)
+	for _, input := range []string{"image.png", "file://" + filepath.Join(dir, "image.png"), "~/image.png"} {
+		t.Run(input, func(t *testing.T) {
+			captured := make(chan capturedRequest, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				captured <- capturedRequest{body: body, err: err}
+				_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"seen"}}]}`)
+			}))
+			defer server.Close()
+			if _, err := Analyze(context.Background(), Provider{
+				API: "openai-completions", BaseURL: server.URL, Model: "vision-model",
+			}, input, "q"); err != nil {
+				t.Fatalf("Analyze(%q): %v", input, err)
+			}
+			got := <-captured
+			if got.err != nil {
+				t.Fatal(got.err)
+			}
+			if !strings.Contains(string(got.body), "data:image/png;base64,") {
+				t.Fatalf("payload did not carry the local image: %s", got.body)
 			}
 		})
 	}

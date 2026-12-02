@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -17,6 +22,67 @@ type OutputImage struct {
 }
 
 var nonSlug = regexp.MustCompile(`[^a-z0-9]+`)
+
+// PixelsOf is an image's WIDTHxHEIGHT, read from its header; "" when it
+// can't be read. WebP is not decoded because the module keeps its
+// dependencies minimal.
+func PixelsOf(data []byte) string {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%dx%d", cfg.Width, cfg.Height)
+}
+
+// PixelsSaid is the line a tool result says the images' sizes in, so what
+// came back can be checked against the resolution asked (tier): which
+// sizes, and when one is well under the tier, that the model drew it at
+// its own. "" for no sizes. It is copied from Magpie
+// internal/gateway/draw_tier.go at commit
+// 74563e10410e4e3fe3a90cad4f06fc2f5ea38707.
+func PixelsSaid(sizes []string, tier string) string {
+	var known []string
+	small := false
+	for _, px := range sizes {
+		if px == "" {
+			continue
+		}
+		known = append(known, px)
+		w, h, _ := strings.Cut(px, "x")
+		x, _ := strconv.Atoi(w)
+		y, _ := strconv.Atoi(h)
+		if e := tierEdge(tier); e > 0 && max(x, y) < e*3/4 {
+			small = true
+		}
+	}
+	if len(known) == 0 {
+		return ""
+	}
+	what := "The image is"
+	if len(known) > 1 {
+		what = "The images are"
+	}
+	line := fmt.Sprintf("%s %s pixels", what, strings.Join(known, ", "))
+	if small {
+		line += fmt.Sprintf(", under the %s asked: the model drew at the largest size it gives", tier)
+	} else if tier != "" {
+		line += fmt.Sprintf(" (%s asked)", tier)
+	}
+	return line + ".\n"
+}
+
+func tierEdge(tier string) int {
+	switch strings.ToUpper(tier) {
+	case "1K":
+		return 1024
+	case "2K":
+		return 2048
+	case "4K":
+		return 4096
+	default:
+		return 0
+	}
+}
 
 // GenerationTarget applies Magpie Image MCP's path semantics: a file or
 // folder, relative to the MCP process or absolute, with automatic numbering.

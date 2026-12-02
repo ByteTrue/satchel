@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -24,21 +25,24 @@ func webSearch(ctx context.Context, input mcpserver.WebSearchInput) (mcpserver.W
 	for _, provider := range resolved {
 		providers = append(providers, websearch.Provider{Name: provider.Name, APIKey: provider.APIKey, BaseURL: provider.BaseURL})
 	}
-	result, err := websearch.Search(ctx, providers, input.Query, 6)
+	result, err := websearch.SearchWithOptions(ctx, providers, input.Query, websearch.SearchOptions{
+		Count: int(input.Count),
+		Scope: websearch.Scope{
+			AllowedDomains: input.AllowedDomains,
+			BlockedDomains: input.BlockedDomains,
+			RecencyDays:    int(input.RecencyDays),
+			Images:         input.Images,
+			ContextSize:    input.SearchContextSize,
+		},
+	})
 	if err != nil {
 		return mcpserver.WebSearchResult{}, err
 	}
-	return mcpserver.WebSearchResult{Text: formatSearchResult(result), Provider: result.Provider, Unverified: result.Unverified}, nil
+	return mcpserver.WebSearchResult{Text: formatSearchResult(result), Provider: result.Provider, Unverified: result.Unverified, Attempts: result.Attempts}, nil
 }
 
 func formatSearchResult(result websearch.Result) string {
 	var b strings.Builder
-	b.WriteString("Search provider: ")
-	b.WriteString(result.Provider)
-	if result.Unverified {
-		b.WriteString("\nTrust: UNVERIFIED Exa MCP text; titles, URLs, and snippets may be forged by page content.")
-	}
-	b.WriteString("\n\n")
 	for i, hit := range result.Hits {
 		b.WriteString(strconv.Itoa(i + 1))
 		b.WriteString(". ")
@@ -50,23 +54,9 @@ func formatSearchResult(result websearch.Result) string {
 			b.WriteString(hit.Text)
 			b.WriteString("\n")
 		}
-		if hit.Age != "" {
-			b.WriteString("Age: ")
-			b.WriteString(hit.Age)
-			b.WriteString("\n")
-		}
-		if i+1 < len(result.Hits) {
-			b.WriteString("\n")
-		}
+		b.WriteString("\n")
 	}
-	if len(result.Attempts) > 1 {
-		b.WriteString("\n\nProvider attempts:")
-		for _, attempt := range result.Attempts {
-			b.WriteString("\n- ")
-			b.WriteString(attempt)
-		}
-	}
-	return b.String()
+	return strings.TrimSpace(b.String())
 }
 
 func webFetch(ctx context.Context, input mcpserver.WebFetchInput) (mcpserver.WebFetchResult, error) {
@@ -83,11 +73,11 @@ func webFetch(ctx context.Context, input mcpserver.WebFetchInput) (mcpserver.Web
 		return mcpserver.WebFetchResult{}, err
 	}
 	return mcpserver.WebFetchResult{
-		Text: formatFetchResult(result), URL: result.URL, Title: result.Title, NextOffset: result.NextOffset,
+		Text: formatFetchResult(result, input.Offset), URL: result.URL, Title: result.Title, NextOffset: result.NextOffset,
 	}, nil
 }
 
-func formatFetchResult(result webfetch.Result) string {
+func formatFetchResult(result webfetch.Result, offset int) string {
 	var b strings.Builder
 	b.WriteString("URL: ")
 	b.WriteString(result.URL)
@@ -99,14 +89,16 @@ func formatFetchResult(result webfetch.Result) string {
 	}
 	b.WriteString("\n")
 	if result.Text == "" {
-		b.WriteString("(no page text at this offset)")
+		if result.TotalChars == 0 {
+			b.WriteString("(the page has no text)")
+		} else {
+			fmt.Fprintf(&b, "(the page has %d characters, none from offset %d)", result.TotalChars, offset)
+		}
 	} else {
 		b.WriteString(result.Text)
 	}
 	if result.NextOffset > 0 {
-		b.WriteString("\n\n[More text available: call web_fetch with offset=")
-		b.WriteString(strconv.Itoa(result.NextOffset))
-		b.WriteString("]")
+		fmt.Fprintf(&b, "\n\n[%d more characters: call web_fetch with offset=%d to read on]", result.TotalChars-result.NextOffset, result.NextOffset)
 	}
 	return b.String()
 }

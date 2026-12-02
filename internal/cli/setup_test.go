@@ -17,7 +17,7 @@ func TestRunSetupConfiguresImageAndToolSwitch(t *testing.T) {
 	t.Setenv("SATCHEL_CONFIG", configPath)
 	outputDir := filepath.Join(root, "images")
 	input := strings.Join([]string{
-		"1", "primary", "1", "http://127.0.0.1:18081/v1", "test-secret", "gpt-image-test", outputDir,
+		"1", "primary", "1", "http://127.0.0.1:18081/v1", "test-secret", "gpt-image-test", "2K", outputDir,
 		"2",
 		"0",
 	}, "\n") + "\n"
@@ -33,7 +33,7 @@ func TestRunSetupConfiguresImageAndToolSwitch(t *testing.T) {
 	if cfg.Tools.GenerateImage {
 		t.Error("tool switch was not changed")
 	}
-	if cfg.Image.Default.Provider != "primary" || cfg.Image.Default.Model != "gpt-image-test" {
+	if cfg.Image.Default.Provider != "primary" || cfg.Image.Default.Model != "gpt-image-test" || cfg.Image.Default.Resolution != "2K" {
 		t.Fatalf("default route = %+v", cfg.Image.Default)
 	}
 	provider := cfg.Image.Providers["primary"]
@@ -94,14 +94,18 @@ func TestRunSetupConfiguresWebAndModuleSwitch(t *testing.T) {
 	}
 }
 
-func TestConfigureWebAcceptsAllNineProviders(t *testing.T) {
-	for _, name := range []string{"exa-free", "bing", "searxng", "bocha", "tavily", "exa", "brave", "jina", "firecrawl"} {
+func TestConfigureWebAcceptsAllProviders(t *testing.T) {
+	for _, name := range []string{"exa-free", "bing", "searxng", "bocha", "tavily", "exa", "brave", "jina", "firecrawl", "you", "deepseek", "volcengine", "wsa", "tinyfish"} {
 		t.Run(name, func(t *testing.T) {
 			cfg := config.Default()
 			cfg.Web.Providers = nil
 			lines := []string{name}
 			if name != "exa-free" && name != "bing" {
-				lines = append(lines, "test-key")
+				if name == "you" {
+					lines = append(lines, "")
+				} else {
+					lines = append(lines, "test-key")
+				}
 			}
 			if name == "searxng" {
 				lines = append(lines, "http://127.0.0.1:8080")
@@ -117,6 +121,9 @@ func TestConfigureWebAcceptsAllNineProviders(t *testing.T) {
 			}
 			if len(cfg.Web.Providers) != 1 || cfg.Web.Providers[0] != name || cfg.Web.BaseURLs[name] == "" {
 				t.Fatalf("configured web provider = %+v", cfg.Web)
+			}
+			if name == "exa-free" && !strings.Contains(out.String(), "Exa-free results are unverified") {
+				t.Fatalf("setup did not warn about unverified Exa-free results: %q", out.String())
 			}
 		})
 	}

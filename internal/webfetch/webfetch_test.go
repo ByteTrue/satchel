@@ -3,6 +3,7 @@ package webfetch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -158,9 +159,6 @@ func TestFetchMaxCharsIsCapped(t *testing.T) {
 func TestFetchBodyLimitContentTypeAndHTTPError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/large":
-			w.Header().Set("Content-Type", "text/plain")
-			_, _ = w.Write([]byte(strings.Repeat("a", maxBodyBytes+1)))
 		case "/pdf":
 			w.Header().Set("Content-Type", "application/pdf")
 			_, _ = w.Write([]byte("%PDF-1.7"))
@@ -177,13 +175,104 @@ func TestFetchBodyLimitContentTypeAndHTTPError(t *testing.T) {
 		path    string
 		message string
 	}{
-		{"/large", "5 MiB"},
 		{"/pdf", "application/pdf"},
 		{"/missing", "404 Not Found: # Not here"},
 	} {
 		_, err := fetcher.Fetch(context.Background(), publicTestURL(t, server.URL, test.path), 0, 0)
 		if err == nil || !strings.Contains(err.Error(), test.message) {
 			t.Errorf("%s error = %v, want substring %q", test.path, err, test.message)
+		}
+	}
+}
+
+func TestFetchBodyTruncatesAtLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		size := maxBodyBytes
+		if r.URL.Path == "/over" {
+			size++
+		}
+		_, _ = w.Write([]byte(strings.Repeat("a", size)))
+	}))
+	defer server.Close()
+	fetcher := fakePublicFetcher(server)
+
+	for _, path := range []string{"/exact", "/over"} {
+		result, err := fetcher.Fetch(context.Background(), publicTestURL(t, server.URL, path), 0, maxFetchChars)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if result.TotalChars != maxBodyBytes {
+			t.Errorf("%s: total = %d, want %d", path, result.TotalChars, maxBodyBytes)
+		}
+		if len([]rune(result.Text)) != maxFetchChars || result.NextOffset != maxFetchChars {
+			t.Errorf("%s: text = %d runes, next = %d", path, len([]rune(result.Text)), result.NextOffset)
+		}
+	}
+}
+
+func TestFetchTruncatedHTMLStillYieldsText(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><body><p>" + strings.Repeat("a", maxBodyBytes) + "</p></body></html>"))
+	}))
+	defer server.Close()
+
+	result, err := fakePublicFetcher(server).Fetch(context.Background(), publicTestURL(t, server.URL, "/html"), 0, maxFetchChars)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Text == "" || result.TotalChars == 0 {
+		t.Fatalf("truncated HTML gave no text: %+v", result)
+	}
+}
+
+func TestFetchRedirectLimit(t *testing.T) {
+	redirects := func(limit int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var step int
+			if _, err := fmt.Sscanf(r.URL.Path, "/r/%d", &step); err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			if step < limit {
+				http.Redirect(w, r, fmt.Sprintf("/r/%d", step+1), http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("done"))
+		}))
+	}
+	exact := redirects(10)
+	defer exact.Close()
+	result, err := fakePublicFetcher(exact).Fetch(context.Background(), publicTestURL(t, exact.URL, "/r/0"), 0, 100)
+	if err != nil || result.Text != "done" {
+		t.Fatalf("10 redirects = %+v, %v", result, err)
+	}
+
+	over := redirects(11)
+	defer over.Close()
+	_, err = fakePublicFetcher(over).Fetch(context.Background(), publicTestURL(t, over.URL, "/r/0"), 0, 100)
+	if err == nil || !strings.Contains(err.Error(), "10 redirects") {
+		t.Fatalf("11 redirects error = %v", err)
+	}
+}
+
+func TestFetchArgumentErrors(t *testing.T) {
+	fetcher := Fetcher{}
+	for _, test := range []struct {
+		url     string
+		offset  int
+		message string
+	}{
+		{"", 0, "web_fetch needs a url"},
+		{"ftp://example.test/page", 0, "web_fetch reads only http:// and https:// URLs, not ftp://example.test/page"},
+		{"ftp://user:pass@example.test/page", 0, "URLs with embedded credentials are not supported"},
+		{"https://example.test/page", -1, "offset can't be negative"},
+	} {
+		_, err := fetcher.Fetch(context.Background(), test.url, test.offset, 10)
+		if err == nil || err.Error() != test.message {
+			t.Errorf("Fetch(%q, %d) error = %v, want %q", test.url, test.offset, err, test.message)
 		}
 	}
 }

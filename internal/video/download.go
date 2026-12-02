@@ -16,11 +16,11 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"satchel/internal/localfile"
 	"satchel/internal/netguard"
 )
 
@@ -79,13 +79,23 @@ func loadReference(ctx context.Context, downloader *videoDownloader, value strin
 		})
 		return ref, err
 	}
-	if strings.Contains(value, "://") {
+	if strings.Contains(value, "://") && !strings.HasPrefix(strings.ToLower(value), "file://") {
 		return referenceImage{}, errors.New("only absolute local paths, HTTP(S) URLs, and data URLs are supported for images")
 	}
-	if !filepath.IsAbs(value) {
-		return referenceImage{}, errors.New("local image reference must be an absolute path")
+	local, err := localfile.Resolve(value)
+	if err != nil {
+		return referenceImage{}, fmt.Errorf("local image reference: %w", err)
 	}
-	f, err := os.Open(value)
+	// Stat before Open: opening a FIFO can block before its non-regular type
+	// would otherwise be rejected.
+	info, err := os.Stat(local)
+	if err != nil {
+		return referenceImage{}, fmt.Errorf("stat image reference: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return referenceImage{}, fmt.Errorf("image reference %q is not a regular file", value)
+	}
+	f, err := os.Open(local)
 	if err != nil {
 		return referenceImage{}, fmt.Errorf("open image reference: %w", err)
 	}

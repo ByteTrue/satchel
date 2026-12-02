@@ -50,9 +50,9 @@ func TestResolveWebProvidersAndProxy(t *testing.T) {
 	}
 }
 
-func TestAllNineWebProvidersLoadAndResolve(t *testing.T) {
+func TestAllWebProvidersLoadAndResolve(t *testing.T) {
 	t.Setenv("SATCHEL_CONFIG", filepath.Join(t.TempDir(), "config.json"))
-	names := []string{"exa-free", "bing", "searxng", "bocha", "tavily", "exa", "brave", "jina", "firecrawl"}
+	names := []string{"exa-free", "bing", "searxng", "bocha", "tavily", "exa", "brave", "jina", "firecrawl", "you", "deepseek", "volcengine", "wsa", "tinyfish"}
 	cfg := Default()
 	cfg.Web.Providers = names
 	cfg.Web.BaseURLs["searxng"] = "https://search.example.test"

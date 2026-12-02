@@ -157,6 +157,70 @@ func TestMaxResultsCap(t *testing.T) {
 	}
 }
 
+func TestSearchWithOptionsScope(t *testing.T) {
+	isolateKeys(t)
+	var body map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		fmt.Fprint(w, `{"results":[{"title":"Go","url":"https://go.dev","content":"text"}]}`)
+	}))
+	defer server.Close()
+
+	_, err := SearchWithOptions(context.Background(), []Provider{{Name: "tavily", APIKey: "tvly-test-key-0001", BaseURL: server.URL}}, "go", SearchOptions{
+		Count: 9,
+		Scope: Scope{
+			AllowedDomains: []string{"https://www.Example.com/path", " docs.python.org ", "bad domain"},
+			BlockedDomains: []string{"spam.test", "www.blocked.test/x"},
+			RecencyDays:    7,
+			Images:         true,
+			ContextSize:    "high",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := body["query"]; got != "go (site:example.com OR site:docs.python.org) -site:spam.test -site:blocked.test" {
+		t.Errorf("query = %q", got)
+	}
+	if got := body["max_results"]; got != float64(9) {
+		t.Errorf("max_results = %v, want 9", got)
+	}
+	for _, name := range []string{"recency_days", "images", "search_context_size"} {
+		if _, found := body[name]; found {
+			t.Errorf("search body has unsupported %s: %+v", name, body)
+		}
+	}
+}
+
+func TestSearchScopeKeepsAtMostTwentySites(t *testing.T) {
+	isolateKeys(t)
+	allowed := make([]string, 21)
+	for i := range allowed {
+		allowed[i] = fmt.Sprintf("site%d.example", i)
+	}
+	var query string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query string `json:"query"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		query = body.Query
+		fmt.Fprint(w, `{"results":[{"title":"Go","url":"https://go.dev"}]}`)
+	}))
+	defer server.Close()
+
+	if _, err := SearchWithOptions(context.Background(), []Provider{{Name: "tavily", APIKey: "tvly-test-key-0001", BaseURL: server.URL}}, "go", SearchOptions{Count: 5, Scope: Scope{AllowedDomains: allowed}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(query, "site:"); got != 20 {
+		t.Errorf("scope has %d sites, want 20: %q", got, query)
+	}
+}
+
 func TestFallbackAndErrorAggregation(t *testing.T) {
 	isolateKeys(t)
 	var mu sync.Mutex
@@ -421,7 +485,7 @@ func TestValidationAndDefaultBaseURLs(t *testing.T) {
 	if _, err := Search(context.Background(), []Provider{{Name: "searxng"}}, "go", 6); err == nil || !strings.Contains(err.Error(), "base URL is required") {
 		t.Errorf("SearXNG without URL: %v", err)
 	}
-	if _, err := Search(context.Background(), []Provider{{Name: "you", APIKey: "secret"}}, "go", 6); err == nil || !strings.Contains(err.Error(), "unsupported") {
+	if _, err := Search(context.Background(), []Provider{{Name: "unknown", APIKey: "secret"}}, "go", 6); err == nil || !strings.Contains(err.Error(), "unsupported") {
 		t.Errorf("unsupported provider: %v", err)
 	}
 	if _, err := Search(context.Background(), []Provider{{Name: "tavily"}}, "go", 6); err == nil || !strings.Contains(err.Error(), "API key is required") {

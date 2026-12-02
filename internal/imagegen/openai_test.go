@@ -37,8 +37,8 @@ func TestOpenAIGenerationsGolden(t *testing.T) {
 		if payload["model"] != "gpt-image-2" || payload["prompt"] != "a cat" || payload["n"] != float64(2) || payload["size"] != "1024x1024" {
 			t.Errorf("payload = %#v", payload)
 		}
-		if payload["quality"] != "high" || payload["background"] != "transparent" {
-			t.Errorf("quality/background = %#v/%#v", payload["quality"], payload["background"])
+		if payload["quality"] != "high" || payload["complexity"] != "high" || payload["background"] != "transparent" {
+			t.Errorf("quality/complexity/background = %#v/%#v/%#v", payload["quality"], payload["complexity"], payload["background"])
 		}
 		if _, exists := payload["response_format"]; exists {
 			t.Errorf("gpt-image payload contains response_format: %#v", payload)
@@ -52,7 +52,7 @@ func TestOpenAIGenerationsGolden(t *testing.T) {
 	images, err := Generate(context.Background(), Provider{
 		API: "openai", BaseURL: server.URL, APIKey: apiKey, Model: "gpt-image-2",
 		Headers: map[string]string{"X-Custom": "custom-value"}, HTTPClient: server.Client(),
-	}, Request{Prompt: "a cat", N: 2, Size: "1024x1024", Quality: "high", Background: "transparent"})
+	}, Request{Prompt: "a cat", N: 2, Size: "1024x1024", Quality: "high", Complexity: "high", Background: "transparent"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestOpenAIMultiImageEditGolden(t *testing.T) {
 		defer r.MultipartForm.RemoveAll()
 		for field, want := range map[string]string{
 			"model": "gpt-image-2", "prompt": "combine", "n": "1", "size": "1536x1024",
-			"quality": "medium", "background": "opaque",
+			"quality": "medium", "complexity": "low", "background": "opaque",
 		} {
 			if got := r.FormValue(field); got != want {
 				t.Errorf("form %s = %q, want %q", field, got, want)
@@ -121,12 +121,54 @@ func TestOpenAIMultiImageEditGolden(t *testing.T) {
 
 	images, err := Generate(context.Background(), Provider{
 		API: "openai", BaseURL: server.URL, Model: "gpt-image-2", HTTPClient: server.Client(),
-	}, Request{Prompt: "combine", Images: []string{first, second}, Size: "1536x1024", Quality: "medium", Background: "opaque"})
+	}, Request{Prompt: "combine", Images: []string{first, second}, Size: "1536x1024", Quality: "medium", Complexity: "low", Background: "opaque"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(images) != 1 || !bytes.Equal(images[0].Data, testPNG) {
 		t.Fatalf("images = %#v", images)
+	}
+}
+
+func TestOpenAIRetriesWithoutARefusedTierOnce(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload struct {
+					Size string `json:"size"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Errorf("decode request: %v", err)
+				}
+				switch calls.Add(1) {
+				case 1:
+					if payload.Size != "3840x2160" {
+						t.Errorf("first size = %q, want the 4K 16:9 size", payload.Size)
+					}
+					w.WriteHeader(status)
+					fmt.Fprint(w, `{"error":{"message":"resolution not supported"}}`)
+				case 2:
+					if payload.Size != "16:9" {
+						t.Errorf("retry size = %q, want the ratio asked", payload.Size)
+					}
+					fmt.Fprintf(w, `{"data":[{"b64_json":%q}]}`, base64.StdEncoding.EncodeToString(testPNG))
+				default:
+					t.Errorf("unexpected request %d", calls.Load())
+				}
+			}))
+			defer server.Close()
+
+			images, err := Generate(context.Background(), Provider{
+				API: "openai", BaseURL: server.URL, Model: "gpt-image-2", HTTPClient: server.Client(),
+			}, Request{Prompt: "draw", Size: "16:9", Resolution: "4K"})
+			if err != nil || len(images) != 1 || !bytes.Equal(images[0].Data, testPNG) {
+				t.Fatalf("images = %#v, err = %v", images, err)
+			}
+			if got := calls.Load(); got != 2 {
+				t.Fatalf("requests = %d, want one attempt and one retry", got)
+			}
+		})
 	}
 }
 
@@ -177,6 +219,26 @@ func TestOpenAIOmitsEmptyQualityAndBackground(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestGenerateAutoResolutionDoesNotUseTierSize(t *testing.T) {
+	var payload map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		fmt.Fprintf(w, `{"data":[{"b64_json":%q}]}`, base64.StdEncoding.EncodeToString(testPNG))
+	}))
+	defer server.Close()
+	images, err := Generate(context.Background(), Provider{
+		API: "openai", BaseURL: server.URL, Model: "gpt-image-2", HTTPClient: server.Client(),
+	}, Request{Prompt: "draw", Size: "4K", Resolution: "auto"})
+	if err != nil || len(images) != 1 {
+		t.Fatalf("images = %#v, err = %v", images, err)
+	}
+	if _, ok := payload["size"]; ok {
+		t.Fatalf("auto resolution sent size %v, want no tier", payload["size"])
 	}
 }
 

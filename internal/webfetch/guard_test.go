@@ -3,7 +3,9 @@ package webfetch
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +26,8 @@ func TestFetchRejectsNonPublicTargets(t *testing.T) {
 				return []netip.Addr{netip.MustParseAddr("10.1.2.3")}, nil
 			case "mixed.test":
 				return []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("::ffff:10.0.0.1")}, nil
+			case "fake-mixed.test":
+				return []netip.Addr{netip.MustParseAddr("198.18.0.1"), netip.MustParseAddr("10.0.0.1")}, nil
 			default:
 				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 			}
@@ -46,6 +50,7 @@ func TestFetchRejectsNonPublicTargets(t *testing.T) {
 		"http://service.localhost/",
 		"http://intranet.test/",
 		"http://mixed.test/",
+		"http://fake-mixed.test/",
 	} {
 		_, err := fetcher.Fetch(context.Background(), rawURL, 0, 0)
 		if !errors.Is(err, errPrivateAddress) {
@@ -160,6 +165,178 @@ func TestExplicitProxyReceivesOnlyCheckedAddress(t *testing.T) {
 	}
 	if host := <-seenHost; host != "93.184.216.34:80" {
 		t.Fatalf("proxy Host = %q, want pinned public IP", host)
+	}
+}
+
+func TestFakeIPDirectPinsAddress(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("through the tunnel"))
+	}))
+	defer origin.Close()
+	dialed := make(chan string, 1)
+	fetcher := Fetcher{
+		lookupIP: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("198.18.0.1")}, nil
+		},
+		dialPinned: func(ctx context.Context, _ *net.Dialer, network, address string) (net.Conn, error) {
+			dialed <- address
+			return (&net.Dialer{}).DialContext(ctx, network, origin.Listener.Addr().String())
+		},
+	}
+	result, err := fetcher.Fetch(context.Background(), "http://fake.example/resource", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Text != "through the tunnel" {
+		t.Fatalf("result = %+v", result)
+	}
+	if address := <-dialed; address != "198.18.0.1:80" {
+		t.Fatalf("dialed %q, want the pinned fake address", address)
+	}
+}
+
+func TestFakeIPThroughLocalProxyUsesName(t *testing.T) {
+	seen := make(chan string, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.URL.Host + " " + r.Host
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("proxied fake"))
+	}))
+	defer proxy.Close()
+	fetcher := Fetcher{
+		Proxy: proxy.URL,
+		lookupIP: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("198.18.0.1")}, nil
+		},
+	}
+	result, err := fetcher.Fetch(context.Background(), "http://fake.example/resource", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Text != "proxied fake" {
+		t.Fatalf("result = %+v", result)
+	}
+	if got := <-seen; got != "fake.example:80 fake.example:80" {
+		t.Fatalf("proxy saw %q, want the name, never the fake address", got)
+	}
+}
+
+func TestFakeIPThroughRemoteProxyIsRejected(t *testing.T) {
+	var contacted atomic.Bool
+	fetcher := Fetcher{
+		Proxy: "http://93.184.216.34:9",
+		lookupIP: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("198.18.0.1")}, nil
+		},
+		dialPinned: func(context.Context, *net.Dialer, string, string) (net.Conn, error) {
+			contacted.Store(true)
+			return nil, errors.New("dialed")
+		},
+	}
+	_, err := fetcher.Fetch(context.Background(), "http://fake.example/resource", 0, 0)
+	if !errors.Is(err, errPrivateAddress) {
+		t.Fatalf("remote proxy fake-IP error = %v", err)
+	}
+	if contacted.Load() {
+		t.Fatal("a remote proxy or origin was contacted")
+	}
+}
+
+func TestFakeIPRedirectThroughLocalProxyUsesName(t *testing.T) {
+	seen := make(chan string, 2)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.URL.Host
+		if r.URL.Hostname() == "93.184.216.34" {
+			w.Header().Set("Location", "http://fake.example/final")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("final"))
+	}))
+	defer proxy.Close()
+	fetcher := Fetcher{
+		Proxy: proxy.URL,
+		lookupIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host == "fake.example" {
+				return []netip.Addr{netip.MustParseAddr("198.18.0.1")}, nil
+			}
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+	}
+	result, err := fetcher.Fetch(context.Background(), "http://public.example/start", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Text != "final" {
+		t.Fatalf("result = %+v", result)
+	}
+	if first, second := <-seen, <-seen; first != "93.184.216.34:80" || second != "fake.example:80" {
+		t.Fatalf("proxy saw %q then %q", first, second)
+	}
+}
+
+func TestFakeIPHTTPSProxyConnectsByName(t *testing.T) {
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("secure"))
+	}))
+	defer origin.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(origin.Certificate())
+	previous := upstreamTLS
+	upstreamTLS = &tls.Config{RootCAs: roots}
+	defer func() { upstreamTLS = previous }()
+
+	connects := make(chan string, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
+			return
+		}
+		connects <- r.Host
+		upstream, err := net.Dial("tcp", origin.Listener.Addr().String())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			upstream.Close()
+			http.Error(w, "no hijacker", http.StatusInternalServerError)
+			return
+		}
+		client, _, err := hijacker.Hijack()
+		if err != nil {
+			upstream.Close()
+			return
+		}
+		_, _ = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		go func() {
+			_, _ = io.Copy(upstream, client)
+			upstream.Close()
+		}()
+		_, _ = io.Copy(client, upstream)
+		client.Close()
+	}))
+	defer proxy.Close()
+
+	fetcher := Fetcher{
+		Proxy: proxy.URL,
+		lookupIP: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("198.18.0.1")}, nil
+		},
+	}
+	result, err := fetcher.Fetch(context.Background(), "https://example.com/page", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Text != "secure" {
+		t.Fatalf("result = %+v", result)
+	}
+	if got := <-connects; got != "example.com:443" {
+		t.Fatalf("CONNECT host = %q, want the origin name", got)
 	}
 }
 

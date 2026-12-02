@@ -1,9 +1,12 @@
 // Package websearch implements Satchel's narrow standalone search APIs.
 //
-// Provider protocols, response handling, and safety code are selectively
-// adapted from Magpie internal/gateway/search_api.go and
-// internal/provider/search_api.go at commit
-// 4534561f6bb8f8353a67801fbe864a6502517022.
+// Provider protocols, response handling, count/scope, and safety code are
+// selectively adapted from Magpie internal/gateway/search_api.go,
+// internal/gateway/search_mcp.go, internal/gateway/searchopts.go, and
+// internal/provider/search_api.go at commits
+// 4534561f6bb8f8353a67801fbe864a6502517022 and
+// 74563e10410e4e3fe3a90cad4f06fc2f5ea38707 (count/scope and the You,
+// DeepSeek, Volcengine, WSA, and TinyFish protocols).
 // Magpie is Copyright (c) 2026 yetone, MIT licensed.
 package websearch
 
@@ -30,17 +33,26 @@ const (
 	maxResponseBytes  = 4 << 20
 	attemptTimeout    = 30 * time.Second
 	searchUserAgent   = "satchel-search/1"
+
+	deepseekQueryMax = 128
+	volcQueryMax     = 100
+	youFreeSearch    = "https://api.you.com/v1/agents/search"
 )
 
 var defaultBaseURLs = map[string]string{
-	"exa-free":  "https://mcp.exa.ai/mcp",
-	"bing":      "https://www.bing.com",
-	"bocha":     "https://api.bochaai.com",
-	"tavily":    "https://api.tavily.com",
-	"brave":     "https://api.search.brave.com",
-	"exa":       "https://api.exa.ai",
-	"jina":      "https://s.jina.ai",
-	"firecrawl": "https://api.firecrawl.dev",
+	"exa-free":   "https://mcp.exa.ai/mcp",
+	"bing":       "https://www.bing.com",
+	"bocha":      "https://api.bochaai.com",
+	"tavily":     "https://api.tavily.com",
+	"brave":      "https://api.search.brave.com",
+	"exa":        "https://api.exa.ai",
+	"jina":       "https://s.jina.ai",
+	"firecrawl":  "https://api.firecrawl.dev",
+	"you":        "https://ydc-index.io",
+	"deepseek":   "https://api.deepseek.com",
+	"volcengine": "https://open.feedcoopapi.com",
+	"wsa":        "https://api.wsa.cloud.tencent.com",
+	"tinyfish":   "https://api.search.tinyfish.ai",
 }
 
 // Provider is one configured search API. APIKey may contain several keys
@@ -51,6 +63,8 @@ type Provider struct {
 	APIKey     string
 	BaseURL    string
 	HTTPClient *http.Client
+
+	baseConfigured bool
 }
 
 // DefaultProviders returns the keyless provider used when no chain was configured.
@@ -75,11 +89,35 @@ type Result struct {
 	Unverified bool
 }
 
+// Scope narrows a search by sites, recency, images, and context size.
+// Satchel's search APIs only support the sites, as search operators; the
+// other fields are kept for providers that may take them later.
+type Scope struct {
+	AllowedDomains []string
+	BlockedDomains []string
+	RecencyDays    int
+	Images         bool
+	ContextSize    string
+}
+
+// SearchOptions is one search's result count and scope.
+type SearchOptions struct {
+	Count int
+	Scope Scope
+}
+
 // Search tries providers in order until one returns at least one hit.
 // A nil provider slice selects DefaultProviders. maxResults defaults to 6 and
 // is capped at 20. Empty answers and all errors
 // are aggregated when no provider succeeds.
-func Search(ctx context.Context, providers []Provider, query string, maxResults int) (result Result, err error) {
+func Search(ctx context.Context, providers []Provider, query string, maxResults int) (Result, error) {
+	return SearchWithOptions(ctx, providers, query, SearchOptions{Count: maxResults})
+}
+
+// SearchWithOptions is Search with a result count and scope. Only the first
+// provider with results is kept, as in Magpie.
+func SearchWithOptions(ctx context.Context, providers []Provider, query string, options SearchOptions) (result Result, err error) {
+	maxResults := options.Count
 	var secrets []string
 	for _, provider := range providers {
 		secrets = append(secrets, splitKeys(provider.APIKey)...)
@@ -103,6 +141,7 @@ func Search(ctx context.Context, providers []Provider, query string, maxResults 
 	if query == "" {
 		return Result{}, errors.New("search query is required")
 	}
+	query = scopeQuery(query, options.Scope)
 	if providers == nil {
 		providers = DefaultProviders()
 	}
@@ -145,6 +184,60 @@ func Search(ctx context.Context, providers []Provider, query string, maxResults 
 	return result, errors.Join(errs...)
 }
 
+func scopeQuery(query string, scope Scope) string {
+	allowed := normalizeSites(scope.AllowedDomains)
+	blocked := normalizeSites(scope.BlockedDomains)
+	if len(allowed) == 0 && len(blocked) == 0 {
+		return query
+	}
+	var b strings.Builder
+	b.WriteString(query)
+	if len(allowed) > 0 {
+		b.WriteString(" (")
+		for index, domain := range allowed {
+			if index > 0 {
+				b.WriteString(" OR ")
+			}
+			b.WriteString("site:" + domain)
+		}
+		b.WriteString(")")
+	}
+	for _, domain := range blocked {
+		b.WriteString(" -site:" + domain)
+	}
+	return b.String()
+}
+
+func normalizeSites(domains []string) []string {
+	var out []string
+	for _, domain := range domains {
+		if site := siteOf(domain); site != "" {
+			out = append(out, site)
+		}
+		if len(out) == 20 {
+			break
+		}
+	}
+	return out
+}
+
+// siteOf is a domain argument's host, following Magpie's siteOf: a model may
+// write a URL, and a value with whitespace is not a site.
+func siteOf(domain string) string {
+	domain = strings.TrimSpace(domain)
+	if strings.Contains(domain, "://") {
+		if u, err := url.Parse(domain); err == nil {
+			domain = u.Host
+		}
+	}
+	domain = strings.TrimPrefix(strings.ToLower(domain), "www.")
+	domain, _, _ = strings.Cut(domain, "/")
+	if strings.ContainsAny(domain, " \t\"'") {
+		return ""
+	}
+	return domain
+}
+
 func normalizeProvider(provider Provider) (Provider, error) {
 	provider.Name = strings.ToLower(strings.TrimSpace(provider.Name))
 	base, known := defaultBaseURLs[provider.Name]
@@ -152,6 +245,7 @@ func normalizeProvider(provider Provider) (Provider, error) {
 		return provider, fmt.Errorf("unsupported search provider %q", provider.Name)
 	}
 	provider.BaseURL = strings.TrimRight(strings.TrimSpace(provider.BaseURL), "/")
+	provider.baseConfigured = provider.BaseURL != ""
 	if provider.BaseURL == "" {
 		if provider.Name == "searxng" {
 			return provider, errors.New("SearXNG base URL is required")
@@ -172,7 +266,7 @@ func searchProvider(ctx context.Context, provider Provider, query string, limit 
 	keys := splitKeys(provider.APIKey)
 	if len(keys) == 0 {
 		switch provider.Name {
-		case "exa-free", "bing", "searxng":
+		case "exa-free", "bing", "searxng", "you":
 			keys = []string{""}
 		default:
 			return nil, errors.New("API key is required")
@@ -241,8 +335,11 @@ func ask(ctx context.Context, provider Provider, key, query string, limit int) (
 			request.Header.Set("Content-Type", "application/json")
 		}
 	}
+	getAt := func(at string, values url.Values) {
+		request, err = http.NewRequestWithContext(ctx, http.MethodGet, at+"?"+values.Encode(), nil)
+	}
 	get := func(path string, values url.Values) {
-		request, err = http.NewRequestWithContext(ctx, http.MethodGet, provider.BaseURL+path+"?"+values.Encode(), nil)
+		getAt(provider.BaseURL+path, values)
 	}
 
 	switch provider.Name {
@@ -261,17 +358,39 @@ func ask(ctx context.Context, provider Provider, key, query string, limit int) (
 		post("/v2/search", map[string]any{"query": query, "limit": limit})
 	case "searxng":
 		get("/search", url.Values{"q": {query}, "format": {"json"}})
+	case "deepseek":
+		post("/v1/tools/search", map[string]any{"query": firstRunes(query, deepseekQueryMax), "count": limit})
+	case "volcengine":
+		post("/search_api/web_search", map[string]any{"Query": firstRunes(query, volcQueryMax), "SearchType": "web",
+			"Count": limit, "Filter": map[string]any{"NeedUrl": true}})
+	case "wsa":
+		post("/SearchPro", map[string]any{"Query": query, "Cnt": wsaCntFor(limit)})
+	case "tinyfish":
+		get("/", url.Values{"query": {query}})
+	case "you":
+		switch {
+		case key != "":
+			post("/v1/search", map[string]any{"query": query, "count": limit})
+		case provider.baseConfigured && provider.BaseURL != defaultBaseURLs["you"]:
+			get("/v1/agents/search", url.Values{"query": {query}, "count": {fmt.Sprint(limit)}})
+		default:
+			getAt(youFreeSearch, url.Values{"query": {query}, "count": {fmt.Sprint(limit)}})
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
 	request.Header.Set("Accept", "application/json")
-	request.Header.Set("User-Agent", searchUserAgent)
+	userAgent := searchUserAgent
+	if provider.Name == "you" {
+		userAgent += " youdotcom-integration/yetone-magpie"
+	}
+	request.Header.Set("User-Agent", userAgent)
 	if key != "" {
 		switch provider.Name {
 		case "brave":
 			request.Header.Set("X-Subscription-Token", key)
-		case "exa":
+		case "exa", "you", "tinyfish":
 			request.Header.Set("X-API-Key", key)
 		default:
 			request.Header.Set("Authorization", "Bearer "+key)
@@ -313,10 +432,22 @@ func ask(ctx context.Context, provider Provider, key, query string, limit int) (
 	if response.StatusCode >= 300 && response.StatusCode < 400 && response.Header.Get("Location") != "" {
 		return nil, errors.New(response.Status + ": cross-origin redirect refused")
 	}
-	if response.StatusCode >= 300 {
-		message := redact(apiError(body, response.Status), []string{key})
-		if keyRefusal(response.StatusCode) {
-			return nil, searchRefusal{response.StatusCode, message, response.Header.Get("Retry-After")}
+	status := response.StatusCode
+	vendorMessage := ""
+	switch provider.Name {
+	case "volcengine":
+		status, vendorMessage = volcSearchError(body, status)
+	case "wsa":
+		status, vendorMessage = wsaSearchError(body, status)
+	}
+	if status >= 300 {
+		message := vendorMessage
+		if message == "" {
+			message = apiError(body, response.Status)
+		}
+		message = redact(message, []string{key})
+		if keyRefusal(status) {
+			return nil, searchRefusal{status, message, response.Header.Get("Retry-After")}
 		}
 		return nil, errors.New(message)
 	}
@@ -427,6 +558,14 @@ type rawHit struct {
 }
 
 func readHits(provider string, body []byte) ([]Hit, error) {
+	switch provider {
+	case "you":
+		return readYouHits(body)
+	case "volcengine":
+		return readVolcHits(body)
+	case "wsa":
+		return readWSAHits(body)
+	}
 	var out struct {
 		Results []rawHit `json:"results"`
 		Web     struct {

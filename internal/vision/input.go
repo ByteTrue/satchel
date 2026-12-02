@@ -1,5 +1,6 @@
 // Single-image input handling is selectively adapted from Magpie
-// internal/gateway/vision_mcp.go (mcpImageSrc) and public-address downloading
+// internal/gateway/vision_mcp.go (mcpImageSrc) at commit
+// 74563e10410e4e3fe3a90cad4f06fc2f5ea38707 and public-address downloading
 // from internal/gateway/image_fetch_guard.go at commit
 // 4534561f6bb8f8353a67801fbe864a6502517022. The transport also follows
 // Satchel internal/imagegen/download.go, adapted from the same Magpie baseline.
@@ -17,11 +18,11 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"satchel/internal/localfile"
 	"satchel/internal/netguard"
 )
 
@@ -78,7 +79,7 @@ func validateImageURL(u *url.URL) error {
 func loadImage(ctx context.Context, downloader *imageDownloader, value string) ([]image, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return nil, errors.New("analyze_image needs an image: an absolute file path, an HTTP(S) URL, or a data URL")
+		return nil, errors.New("analyze_image needs an image: a file path, an http(s) URL or a data URL")
 	}
 	low := strings.ToLower(value)
 	var loaded image
@@ -96,50 +97,55 @@ func loadImage(ctx context.Context, downloader *imageDownloader, value string) (
 			return nil, err
 		}
 	default:
-		if strings.Contains(value, "://") {
-			return nil, errors.New("only absolute local paths, HTTP(S) URLs, and data URLs are supported")
+		if strings.Contains(value, "://") && !strings.HasPrefix(low, "file://") {
+			return nil, errors.New("only local paths, HTTP(S) URLs, and data URLs are supported")
 		}
-		if !filepath.IsAbs(value) {
-			return nil, errors.New("analyze_image local image path must be absolute")
+		path, err := localImagePath(value)
+		if err != nil {
+			return nil, fmt.Errorf("resolve local image path: %w", err)
 		}
-		data, err := readImage(value, maxImageBytes)
+		data, err := readImage(path, maxImageBytes)
 		if err != nil {
 			return nil, err
 		}
 		mimeType := sniffImage(data)
 		if mimeType == "" {
-			return nil, fmt.Errorf("image %q must be PNG, JPEG, GIF, or WebP (checked by magic bytes)", value)
+			return nil, fmt.Errorf("image %q must be PNG, JPEG, GIF, or WebP (checked by magic bytes)", path)
 		}
 		loaded = image{data: base64.StdEncoding.EncodeToString(data), mimeType: mimeType}
 	}
 	return []image{loaded}, nil
 }
 
+// localImagePath resolves the path forms Magpie accepts for local images:
+// file:// prefixes, ~/ home expansion, and paths relative to the MCP process
+// working directory (which is the agent's working directory).
+func localImagePath(value string) (string, error) {
+	return localfile.Resolve(value)
+}
+
+// dataURLImage keeps a data URL exactly as the agent sent it. Magpie only
+// checks the data:image/ prefix and a base64 marker in the first 64 bytes; the
+// provider decides whether the declared media type, base64 and image bytes
+// agree. Re-encoding or sniffing here would change what the provider sees.
 func dataURLImage(value string) (image, error) {
+	lower := strings.ToLower(value)
+	if !strings.HasPrefix(lower, "data:image/") {
+		return image{}, errors.New("image data URL must use an image media type")
+	}
+	head := value
+	if len(head) > 64 {
+		head = head[:64]
+	}
+	if !strings.Contains(strings.ToLower(head), ";base64,") {
+		return image{}, errors.New("image data URL must use base64 encoding")
+	}
 	meta, encoded, ok := strings.Cut(value[len("data:"):], ",")
-	lowerMeta := strings.ToLower(meta)
-	if !ok || !strings.HasPrefix(lowerMeta, "image/") || !strings.HasSuffix(lowerMeta, ";base64") {
-		return image{}, errors.New("image data URL must use an image media type and base64 encoding")
+	if !ok {
+		return image{}, errors.New("image data URL must use base64 encoding")
 	}
-	// Reject an oversized encoding before DecodeString can allocate for it.
-	if len(encoded) > base64.StdEncoding.EncodedLen(maxImageBytes) {
-		return image{}, fmt.Errorf("data URL image exceeds the %d MiB budget", maxImageBytes>>20)
-	}
-	data, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		return image{}, errors.New("image data URL contains invalid base64")
-	}
-	if len(data) == 0 {
-		return image{}, errors.New("image data URL decodes to no bytes")
-	}
-	if len(data) > maxImageBytes {
-		return image{}, fmt.Errorf("data URL image exceeds the %d MiB budget", maxImageBytes>>20)
-	}
-	mimeType := sniffImage(data)
-	if mimeType == "" {
-		return image{}, errors.New("data URL image must be PNG, JPEG, GIF, or WebP (checked by magic bytes)")
-	}
-	return image{data: base64.StdEncoding.EncodeToString(data), mimeType: mimeType}, nil
+	mimeType := strings.Split(meta, ";")[0]
+	return image{data: encoded, mimeType: mimeType, rawURL: value}, nil
 }
 
 // downloadImage deliberately creates a clean request and transport: provider

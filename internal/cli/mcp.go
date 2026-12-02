@@ -3,8 +3,6 @@ package cli
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -12,6 +10,7 @@ import (
 
 	"satchel/internal/config"
 	"satchel/internal/imagegen"
+	"satchel/internal/localfile"
 	"satchel/internal/mcpserver"
 )
 
@@ -19,6 +18,18 @@ func RunMCP(ctx context.Context) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
+	}
+	imageDir := ""
+	if cfg.Tools.GenerateImage {
+		if route, err := config.ResolveImage(cfg); err == nil {
+			imageDir = route.OutputDir
+		}
+	}
+	videoDir := ""
+	if cfg.Tools.GenerateImage {
+		if route, err := config.ResolveVideo(cfg); err == nil {
+			videoDir = route.OutputDir
+		}
 	}
 	server := mcpserver.New(mcpserver.Options{
 		Modules:        currentModules(cfg),
@@ -28,6 +39,8 @@ func RunMCP(ctx context.Context) error {
 		WebSearch:      webSearch,
 		WebFetch:       webFetch,
 		GenerationWait: 20 * time.Second,
+		ImageOutputDir: imageDir,
+		VideoOutputDir: videoDir,
 	})
 	return server.Serve(ctx, &mcp.StdioTransport{})
 }
@@ -45,31 +58,40 @@ func generateImage(ctx context.Context, input mcpserver.GenerateInput) (mcpserve
 	if err != nil {
 		return mcpserver.GenerationResult{}, err
 	}
+	tier, err := imagegen.ImageTier(input.Resolution, input.Size, route.Resolution)
+	if err != nil {
+		return mcpserver.GenerationResult{}, err
+	}
 	images, err := imagegen.Generate(ctx, imagegen.Provider{
 		API: route.API, BaseURL: route.BaseURL, APIKey: route.APIKey,
 		Model: route.Model, Headers: route.Headers,
 	}, imagegen.Request{
-		Prompt: input.Prompt, Images: references, N: input.N, Size: input.Size,
-		Quality: input.Quality, Background: input.Background,
+		Prompt: input.Prompt, Images: references, N: int(input.N), Size: input.Size,
+		Quality: input.Quality, Complexity: input.Complexity, Background: input.Background,
+		Resolution: tier,
 	})
 	if err != nil {
 		return mcpserver.GenerationResult{}, err
 	}
 	outputImages := make([]mcpserver.OutputImage, 0, len(images))
-	var revised []string
+	var pixels []string
+	revised, modelText := "", ""
 	for _, image := range images {
 		outputImages = append(outputImages, mcpserver.OutputImage{Data: image.Data, MIMEType: image.MIMEType})
-		if text := strings.TrimSpace(image.RevisedPrompt); text != "" {
-			revised = append(revised, text)
+		if px := mcpserver.PixelsOf(image.Data); px != "" {
+			pixels = append(pixels, px)
+		}
+		if revised == "" {
+			revised = strings.TrimSpace(image.RevisedPrompt)
+		}
+		if modelText == "" {
+			modelText = strings.TrimSpace(image.Text)
 		}
 	}
 	paths, saveErr := mcpserver.SaveGenerationImages(route.OutputDir, input.Path, input.Prompt, outputImages)
-	text := strings.Join(revised, "\n")
+	var notSaved []string
 	if saveErr != nil && len(paths) > 0 {
-		if text != "" {
-			text += "\n\n"
-		}
-		text += "Some images could not be saved: " + saveErr.Error()
+		notSaved = append(notSaved, saveErr.Error())
 		saveErr = nil
 	}
 	if saveErr != nil {
@@ -78,28 +100,30 @@ func generateImage(ctx context.Context, input mcpserver.GenerateInput) (mcpserve
 	if len(paths) == 0 {
 		return mcpserver.GenerationResult{}, errors.New("provider returned no usable generated images")
 	}
-	return mcpserver.GenerationResult{Text: text, Files: paths}, nil
+	return mcpserver.GenerationResult{
+		Kind: "image", Files: paths, Model: route.Model, Pixels: pixels,
+		Tier: tier, RevisedPrompt: revised, NotSaved: notSaved, Text: modelText,
+	}, nil
 }
 
 func resolveMediaPaths(references []string) ([]string, error) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil, err
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, err
-	}
 	out := make([]string, len(references))
 	for i, reference := range references {
 		reference = strings.TrimSpace(reference)
-		switch {
-		case strings.HasPrefix(reference, "~/"):
-			reference = filepath.Join(home, reference[2:])
-		case reference != "" && !filepath.IsAbs(reference) && !strings.HasPrefix(reference, "http://") && !strings.HasPrefix(reference, "https://") && !strings.HasPrefix(reference, "data:"):
-			reference = filepath.Join(cwd, reference)
+		if reference == "" || hasRemoteMediaScheme(reference) {
+			out[i] = reference
+			continue
 		}
-		out[i] = reference
+		resolved, err := localfile.Resolve(reference)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = resolved
 	}
 	return out, nil
+}
+
+func hasRemoteMediaScheme(reference string) bool {
+	lower := strings.ToLower(reference)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:")
 }

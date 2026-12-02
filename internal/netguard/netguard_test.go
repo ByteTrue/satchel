@@ -47,3 +47,29 @@ func TestPublic(t *testing.T) {
 		t.Error("an invalid address must not be public")
 	}
 }
+
+func TestFakeIPAnswers(t *testing.T) {
+	fakeA := netip.MustParseAddr("198.18.0.7")
+	fakeAAAA := netip.MustParseAddr("fdfe:dcba:9876::1")
+	real := netip.MustParseAddr("93.184.216.34")
+	if !FakeIP(fakeA) || FakeIP(real) {
+		t.Error("FakeIP classification is wrong")
+	}
+	if !FakeAnswer([]netip.Addr{fakeA}) || FakeAnswer([]netip.Addr{fakeA, real}) {
+		t.Error("FakeAnswer classification is wrong")
+	}
+	if !FakePaired(fakeAAAA, []netip.Addr{fakeA, fakeAAAA}) {
+		t.Error("FakePaired did not recognize a paired AAAA answer")
+	}
+	if FakePaired(fakeAAAA, []netip.Addr{fakeAAAA}) {
+		t.Error("an unpaired fake AAAA is not FakePaired")
+	}
+	loonAAAA := netip.MustParseAddr("fd27:712::5db8:d822")
+	if !LoonPaired(loonAAAA, []netip.Addr{real, loonAAAA}) {
+		t.Error("LoonPaired did not recognize a paired AAAA answer")
+	}
+	dropped := DropPaired([]netip.Addr{fakeA, fakeAAAA, real, loonAAAA})
+	if len(dropped) != 2 || dropped[0] != fakeA || dropped[1] != real {
+		t.Errorf("DropPaired() = %v", dropped)
+	}
+}
