@@ -4,12 +4,11 @@ A portable MCP toolbox for AI agents.
 
 The **satchel** binary is the repository's Go MCP component: the three Magpie capability MCPs—Vision, Image, and Web Search—extracted into one independent Go binary. It provides interactive configuration and a stdio MCP server without a daemon, external runtime, or Magpie provider registry.
 
-> Status: Magpie-compatible tool names, inputs, visible text, and defaults; three CLI-managed modules; image and video generation; four vision protocols; five image-generation protocols; 14 web-search providers; and proxy-aware, SSRF-safe web fetching. See the [current alignment Epic](byissue/epics/2026-12-01-o-对齐Magpie三模块体验/spec.md) for verification status.
+> Status: Magpie-compatible tool names, inputs, visible text, and defaults; three CLI-managed modules; image and video generation; four vision protocols; five image-generation protocols; 14 web-search providers; and proxy-aware, SSRF-safe web fetching.
 
 ## Repository layout
 
 - `cmd/`、`internal/` — Satchel CLI and MCP implementation.
-- `byissue/` — product vision, specs, Epics, and implementation evidence.
 
 Pi-specific `/vendor` provider/model management is maintained as a small extension in [pi-package-mono](https://github.com/ByteTrue/pi-package-mono/tree/main/small-extensions/pi-vendor), not in Satchel.
 

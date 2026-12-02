@@ -33,8 +33,3 @@ Prefer selective copying of proven Magpie vendor protocol and safety code over c
 
 Each copied source records its upstream path and the baseline commit. Keep `THIRD_PARTY_NOTICES.md` and included license texts accurate for the code and dependencies actually distributed.
 
-## ByIssue
-
-This repository uses ByIssue (`byissue/`). Read `byissue/spec/index.md`, the active Epic `spec.md`, and the specific Issue before implementation. Keep Vision (target), Project Spec (stable boundaries), Epic Spec (current bounded change), and Issue evidence separate.
-
-Managed issues stay `-o-` during implementation. Record implementation and verification in the Issue. Do not rename/close Issues, close Epics, create releases, or push tags without explicit user authorization. Commit only when asked, and run the ByIssue open-issue check before a managed close/commit.
